@@ -14,7 +14,11 @@ from PIL import Image
 from src.data.dataset import SegmentationPatchDataset, compose_multiclass_mask
 from src.data.discovery import discover_image_mask_sets
 from src.inference import predict_probabilities_on_image
-from src.losses.combined import MulticlassCEDiceLociCLDiceLoss
+from src.losses.combined import (
+    MulticlassAdaptivePatchLoss,
+    MulticlassCEDiceLociCLDiceLoss,
+)
+from src.losses.factory import build_loss
 from src.metrics.segmentation import join_region_metrics_from_masks, multiclass_metrics_from_masks
 from src.models.factory import build_model
 from src.patching import (
@@ -37,6 +41,34 @@ from src.utils.config import load_config
 def save_image(path: Path, array: np.ndarray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(array).save(path)
+
+
+ADAPTIVE_PATCH_WEIGHTS = {
+    "background_only": {
+        "cross_entropy": 1.0,
+        "dice_loci": 0.0,
+        "dice_inoculum": 0.0,
+        "loci_cldice": 0.0,
+    },
+    "inoculum_only": {
+        "cross_entropy": 0.5,
+        "dice_loci": 0.0,
+        "dice_inoculum": 0.5,
+        "loci_cldice": 0.0,
+    },
+    "loci_only": {
+        "cross_entropy": 0.25,
+        "dice_loci": 0.5,
+        "dice_inoculum": 0.0,
+        "loci_cldice": 0.25,
+    },
+    "loci_and_inoculum": {
+        "cross_entropy": 0.25,
+        "dice_loci": 0.25,
+        "dice_inoculum": 0.25,
+        "loci_cldice": 0.25,
+    },
+}
 
 
 class ConstantMulticlassModel(torch.nn.Module):
@@ -297,6 +329,95 @@ class MulticlassPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(
             parts["loci_cldice"].item(), parts_changed["loci_cldice"].item(), places=7
         )
+
+    def test_adaptive_patch_loss_applies_each_patch_formula_before_batch_mean(self) -> None:
+        torch.manual_seed(8)
+        logits = torch.randn(4, 3, 4, 4, requires_grad=True)
+        targets = torch.zeros(4, 4, 4, dtype=torch.long)
+        targets[1, 0, 0] = 2
+        targets[2, 1, 1] = 1
+        targets[3, 1, 1] = 1
+        targets[3, 2, 2] = 2
+        iterations = torch.tensor([1, 2, 3, 7])
+        loss_fn = MulticlassAdaptivePatchLoss(
+            ADAPTIVE_PATCH_WEIGHTS, iterations=1
+        )
+
+        with patch(
+            "src.losses.combined.soft_cldice_scores_from_probabilities",
+            return_value=torch.tensor([0.2, 0.6]),
+        ) as score_mock:
+            total, parts = loss_fn.forward_with_components(
+                logits, targets, soft_cldice_iterations=iterations
+            )
+
+        probabilities = torch.softmax(logits.float(), dim=1)
+        ce = torch.nn.functional.cross_entropy(
+            logits.float(), targets, reduction="none"
+        ).reshape(4, -1).mean(dim=1)
+
+        def dice_loss(class_id: int) -> torch.Tensor:
+            prediction = probabilities[:, class_id].reshape(4, -1)
+            target = (targets == class_id).float().reshape(4, -1)
+            intersection = (prediction * target).sum(dim=1)
+            denominator = prediction.sum(dim=1) + target.sum(dim=1)
+            return 1.0 - (
+                (2.0 * intersection + 1.0e-6)
+                / (denominator + 1.0e-6)
+            )
+
+        expected_ce = (ce[0] + 0.5 * ce[1] + 0.25 * ce[2] + 0.25 * ce[3]) / 4
+        expected_loci_dice = (0.5 * dice_loss(1)[2] + 0.25 * dice_loss(1)[3]) / 4
+        expected_inoculum_dice = (
+            0.5 * dice_loss(2)[1] + 0.25 * dice_loss(2)[3]
+        ) / 4
+        expected_loci_cldice = (0.25 * 0.8 + 0.25 * 0.4) / 4
+
+        torch.testing.assert_close(parts["weighted_cross_entropy"], expected_ce)
+        torch.testing.assert_close(parts["weighted_loci_dice"], expected_loci_dice)
+        torch.testing.assert_close(
+            parts["weighted_inoculum_dice"], expected_inoculum_dice
+        )
+        torch.testing.assert_close(
+            parts["weighted_loci_cldice"],
+            torch.tensor(expected_loci_cldice),
+        )
+        torch.testing.assert_close(
+            total,
+            expected_ce + expected_loci_dice
+            + expected_inoculum_dice + expected_loci_cldice,
+        )
+        for patch_type in ADAPTIVE_PATCH_WEIGHTS:
+            self.assertAlmostEqual(
+                parts[f"patch_fraction_{patch_type}"].item(), 0.25
+            )
+        self.assertEqual(score_mock.call_args.args[0].shape[0], 2)
+        self.assertEqual(
+            score_mock.call_args.kwargs["iterations"].tolist(), [3, 7]
+        )
+        total.backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        self.assertGreater(logits.grad[0].abs().sum().item(), 0.0)
+
+    def test_multiclass_config_selects_valid_adaptive_patch_loss(self) -> None:
+        config = load_config("multiclass-config.yaml")
+        loss = build_loss(config["loss"])
+
+        self.assertIsInstance(loss, MulticlassAdaptivePatchLoss)
+        self.assertEqual(
+            set(config["loss"]["patch_type_weights"]),
+            set(ADAPTIVE_PATCH_WEIGHTS),
+        )
+
+    def test_adaptive_patch_loss_rejects_weights_that_do_not_sum_to_one(self) -> None:
+        invalid = {
+            patch_type: dict(weights)
+            for patch_type, weights in ADAPTIVE_PATCH_WEIGHTS.items()
+        }
+        invalid["background_only"]["cross_entropy"] = 0.5
+
+        with self.assertRaisesRegex(ValueError, "must sum to 1.0"):
+            MulticlassAdaptivePatchLoss(invalid)
 
     def test_softmax_stitching_argmax_and_per_class_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

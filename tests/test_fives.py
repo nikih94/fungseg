@@ -130,6 +130,8 @@ class FivesTests(unittest.TestCase):
             "config.yaml",
             "config_segformer_mit_b3.yaml",
             "multiclass-config.yaml",
+            "multiclass-config-HRNet.yaml",
+            "multiclass-config-deeplabV3+.yaml",
             "multiclass-segformer-config.yaml",
             "multiclass-segformer-mit-b3-geometry-config.yaml",
         ):

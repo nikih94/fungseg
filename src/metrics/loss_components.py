@@ -102,6 +102,27 @@ def loss_component_metrics(
             "loci_soft_cldice_loss": float(parts["loci_cldice"].item()),
         }
 
+    if loss_name == "multiclass_adaptive_patch_ce_dice_loci_cldice":
+        from src.losses.factory import build_loss
+
+        parts = build_loss(config).components(
+            logits, targets, soft_cldice_iterations
+        )
+        names = {
+            "weighted_cross_entropy": "weighted_cross_entropy",
+            "weighted_loci_dice": "weighted_loci_dice_loss",
+            "weighted_inoculum_dice": "weighted_inoculum_dice_loss",
+            "weighted_loci_cldice": "weighted_loci_soft_cldice_loss",
+            "patch_fraction_background_only": "patch_fraction_background_only",
+            "patch_fraction_inoculum_only": "patch_fraction_inoculum_only",
+            "patch_fraction_loci_only": "patch_fraction_loci_only",
+            "patch_fraction_loci_and_inoculum": "patch_fraction_loci_and_inoculum",
+        }
+        return {
+            names[name]: float(value.item())
+            for name, value in parts.items()
+        }
+
     if loss_name in {
         "bce_with_logits",
         "bce",

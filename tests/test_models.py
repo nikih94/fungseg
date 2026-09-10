@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -11,12 +12,140 @@ from src.losses.combined import (
 from src.losses.factory import build_loss
 from src.metrics.segmentation import multiclass_metrics_from_masks
 from src.models.factory import build_model
+from src.models.hrnet import (
+    HRNETV2_W32_CHECKPOINT,
+    MMSegHRNetV2W32,
+)
+from src.models.segformer_refinement import SegformerMitFullResolutionRefinement
 from src.models.wrappers import extract_logits
 from src.optim.factory import build_optimizer
 from src.utils.config import load_config
 
 
 class ModelFactoryTests(unittest.TestCase):
+    def test_multiclass_hrnetv2_w32_pipeline(self) -> None:
+        config = load_config("multiclass-config-HRNet.yaml")
+        self.assertEqual(config["segmentation"]["mode"], "multiclass")
+        self.assertEqual(config["model"]["name"], "hrnetv2_w32")
+        self.assertEqual(config["model"]["encoder_name"], "hrnetv2_w32")
+        self.assertEqual(config["model"]["encoder_weights"], "imagenet")
+        self.assertEqual(config["model"]["num_classes"], 3)
+
+        config["model"]["encoder_weights"] = None
+        model = build_model(config["model"]).eval()
+        self.assertIsInstance(model, MMSegHRNetV2W32)
+        captured: dict[str, object] = {}
+        model.encoder.register_forward_hook(
+            lambda _module, _inputs, output: captured.__setitem__("encoder", output)
+        )
+        with torch.no_grad():
+            logits = model(torch.zeros(1, 3, 64, 64))
+
+        encoder_features = captured["encoder"]
+        self.assertIsInstance(encoder_features, list)
+        self.assertEqual(
+            [tuple(feature.shape) for feature in encoder_features],
+            [
+                (1, 32, 16, 16),
+                (1, 64, 8, 8),
+                (1, 128, 4, 4),
+                (1, 256, 2, 2),
+            ],
+        )
+        feature_conv = model.decoder.convs[0].conv
+        classifier = model.decoder.conv_seg
+        self.assertEqual(model.decoder.input_transform, "resize_concat")
+        self.assertEqual(
+            (feature_conv.in_channels, feature_conv.out_channels),
+            (480, 480),
+        )
+        self.assertEqual(feature_conv.kernel_size, (1, 1))
+        self.assertIsInstance(model.decoder.convs[0].norm, torch.nn.SyncBatchNorm)
+        self.assertIsInstance(model.decoder.convs[0].activate, torch.nn.ReLU)
+        self.assertEqual(
+            (classifier.in_channels, classifier.out_channels),
+            (480, 3),
+        )
+        self.assertEqual(classifier.kernel_size, (1, 1))
+        self.assertFalse(model.decoder.concat_input)
+        self.assertIsNone(model.decoder.dropout)
+        self.assertEqual(tuple(logits.shape), (1, 3, 64, 64))
+
+        optimizer = build_optimizer(model, config["optimizer"])
+        groups = {group["group_name"]: group for group in optimizer.param_groups}
+        encoder_ids = {id(parameter) for parameter in groups["encoder"]["params"]}
+        decoder_ids = {id(parameter) for parameter in groups["decoder"]["params"]}
+        self.assertEqual(
+            encoder_ids,
+            {id(parameter) for parameter in model.encoder.parameters()},
+        )
+        self.assertFalse(encoder_ids & decoder_ids)
+        self.assertEqual(
+            encoder_ids | decoder_ids,
+            {id(parameter) for parameter in model.parameters()},
+        )
+
+    def test_hrnetv2_w32_maps_imagenet_weights_to_openmmlab_checkpoint(self) -> None:
+        config = load_config("multiclass-config-HRNet.yaml")
+        with patch("src.models.hrnet.MMSegHRNetV2W32") as model_class:
+            build_model(config["model"])
+
+        model_class.assert_called_once_with(
+            in_channels=3,
+            num_classes=3,
+            encoder_weights="imagenet",
+        )
+        self.assertEqual(HRNETV2_W32_CHECKPOINT, "open-mmlab://msra/hrnetv2_w32")
+
+    def test_multiclass_deeplabv3plus_resnet50_pipeline(self) -> None:
+        config = load_config("multiclass-config-deeplabV3+.yaml")
+        self.assertEqual(config["segmentation"]["mode"], "multiclass")
+        self.assertEqual(config["model"]["name"], "deeplabv3plus_resnet50")
+        self.assertEqual(config["model"]["encoder_name"], "resnet50")
+        self.assertEqual(config["model"]["encoder_weights"], "imagenet")
+        self.assertEqual(config["model"]["num_classes"], 3)
+
+        config["model"]["encoder_weights"] = None
+        model = build_model(config["model"]).eval()
+        with torch.no_grad():
+            logits = extract_logits(model(torch.zeros(1, 3, 64, 64)))
+        self.assertEqual(tuple(logits.shape), (1, 3, 64, 64))
+
+        optimizer = build_optimizer(model, config["optimizer"])
+        groups = {group["group_name"]: group for group in optimizer.param_groups}
+        encoder_ids = {id(parameter) for parameter in groups["encoder"]["params"]}
+        decoder_ids = {id(parameter) for parameter in groups["decoder"]["params"]}
+        self.assertEqual(
+            encoder_ids,
+            {id(parameter) for parameter in model.encoder.parameters()},
+        )
+        self.assertFalse(encoder_ids & decoder_ids)
+        self.assertEqual(
+            encoder_ids | decoder_ids,
+            {id(parameter) for parameter in model.parameters()},
+        )
+
+    def test_multiclass_segformer_b3_pipeline(self) -> None:
+        config = load_config("multiclass-config-segformer.yaml")
+        self.assertEqual(config["model"]["name"], "segformer_mit_b3")
+        self.assertEqual(config["model"]["encoder_name"], "mit_b3")
+        self.assertEqual(config["model"]["num_classes"], 3)
+        self.assertTrue(config["model"]["refinement"]["enabled"])
+
+        config["model"]["encoder_weights"] = None
+        model = build_model(config["model"]).eval()
+        self.assertIsInstance(model, SegformerMitFullResolutionRefinement)
+        with torch.no_grad():
+            logits = extract_logits(model(torch.zeros(1, 3, 64, 64)))
+
+        self.assertEqual(tuple(logits.shape), (1, 3, 64, 64))
+
+        config["model"]["refinement"]["enabled"] = False
+        unrefined_model = build_model(config["model"])
+        self.assertNotIsInstance(
+            unrefined_model, SegformerMitFullResolutionRefinement
+        )
+
     def test_multiclass_segformer_b2_refinement_pipeline(self) -> None:
         config = load_config("multiclass-segformer-mit-b2-refinement-config.yaml")
 

@@ -131,6 +131,8 @@ class LearningRateConfigAndReportingTests(unittest.TestCase):
         for config_path in (
             "config_segformer_mit_b3.yaml",
             "multiclass-config.yaml",
+            "multiclass-config-HRNet.yaml",
+            "multiclass-config-deeplabV3+.yaml",
             "multiclass-segformer-mit-b1-refinement-config.yaml",
             "multiclass-segformer-mit-b2-refinement-config.yaml",
             "multiclass-segformer-config.yaml",

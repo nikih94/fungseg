@@ -14,6 +14,7 @@ from src.train import (
     build_checkpoint_test_comparison,
     build_cross_fold_test_summary,
     checkpoint_selection_from_history,
+    checkpoint_test_selections,
     persist_checkpoint_test_comparison,
     persist_cross_fold_test_summary,
     split_manifest_rows,
@@ -181,6 +182,41 @@ class CrossValidationTests(unittest.TestCase):
 
         self.assertEqual(checkpoint_selection_from_history(history, "score", "max"), (2, 0.8))
         self.assertEqual(checkpoint_selection_from_history(history, "loss", "min"), (2, 0.2))
+
+    def test_checkpoint_test_selections_include_last_epoch(self) -> None:
+        history = [
+            {"epoch": 1, "score": 0.4},
+            {"epoch": 2, "score": 0.8},
+            {"epoch": 3, "score": 0.7},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fold_dir = Path(tmpdir)
+            (fold_dir / "best.pt").write_bytes(b"best")
+            (fold_dir / "last.pt").write_bytes(b"last")
+
+            selections = checkpoint_test_selections(
+                fold_dir,
+                history,
+                [("best.pt", "score", "max", "global_best")],
+                include_last_checkpoint=True,
+            )
+
+            self.assertEqual(
+                [selection["checkpoint_name"] for selection in selections],
+                ["best.pt", "last.pt"],
+            )
+            self.assertEqual(selections[0]["selection_epoch"], 2)
+            self.assertEqual(
+                selections[1],
+                {
+                    "checkpoint_name": "last.pt",
+                    "checkpoint_path": fold_dir / "last.pt",
+                    "selection_monitor": "epoch",
+                    "selection_mode": "last",
+                    "selection_epoch": 3,
+                    "selection_value": 3.0,
+                },
+            )
 
     def test_split_manifest_rows_include_train_and_val_sources(self) -> None:
         rows = split_manifest_rows(

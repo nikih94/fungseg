@@ -39,6 +39,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "prefetch_factor": 2,
         "pin_memory": True,
         "batch_size": 8,
+        "drop_last": False,
         "image_size": None,
         "train_patch_cache": {"enabled": True},
     },
@@ -157,6 +158,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shallow_channels": [16, 32],
         "refine_half_channels": [128, 64],
         "refine_full_channels": [32, 32],
+        "refinement": {
+            "enabled": False,
+            "shallow_channels": [16, 32],
+            "refine_half_channels": [128, 64],
+            "refine_full_channels": [32, 32],
+        },
     },
     "loss": {
         "name": "bce_dice_cldice",
@@ -222,6 +229,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "inference": {"threshold": 0.5, "save_probabilities": False},
     "test_evaluation": {
         "enabled": True,
+        "include_last_checkpoint": False,
         "threshold_start": 0.5,
         "threshold_stop": 1.0,
         "threshold_step": 0.01,
@@ -350,12 +358,25 @@ def _normalize_validation_config(
                 },
             },
         }
-    composites = full_image.get("composite_metrics", {})
+    explicit_composites = (
+        loaded_full_image.get("composite_metrics")
+        if "composite_metrics" in loaded_full_image
+        else None
+    )
+    composites = (
+        deepcopy(explicit_composites)
+        if explicit_composites is not None
+        else full_image.get("composite_metrics", {})
+    )
     if not isinstance(composites, dict) or not composites:
         raise ValueError(
             "validation.full_image.composite_metrics must be a non-empty mapping."
         )
-    if str(config["segmentation"].get("mode", "binary")).lower() == "multiclass":
+    if (
+        explicit_composites is None
+        and str(config["segmentation"].get("mode", "binary")).lower()
+        == "multiclass"
+    ):
         composites.setdefault(
             "dice_low_cldice_per_image",
             {"weights": {"dice_per_image": 0.9, "cldice_per_image": 0.1}},
@@ -563,6 +584,20 @@ def _normalize_join_masks_config(config: dict[str, Any]) -> None:
     }
 
 
+def _normalize_test_evaluation_config(config: dict[str, Any]) -> None:
+    test_evaluation = config.get("test_evaluation", {})
+    if not isinstance(test_evaluation, dict):
+        raise ValueError("test_evaluation must be a mapping.")
+    include_last = bool(test_evaluation.get("include_last_checkpoint", False))
+    if include_last and not bool(config["checkpointing"].get("save_last", True)):
+        raise ValueError(
+            "test_evaluation.include_last_checkpoint requires "
+            "checkpointing.save_last: true."
+        )
+    test_evaluation["include_last_checkpoint"] = include_last
+    config["test_evaluation"] = test_evaluation
+
+
 def load_config(config_path: str | Path) -> dict[str, Any]:
     config_path = Path(config_path)
     with config_path.open("r", encoding="utf-8") as handle:
@@ -673,6 +708,7 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     background_only_cfg["percentage_of_foreground"] = background_percentage
     _normalize_validation_config(config, loaded)
     _normalize_checkpointing_config(config, loaded)
+    _normalize_test_evaluation_config(config)
     _normalize_join_masks_config(config)
     return config
 
@@ -728,7 +764,9 @@ def config_for_persistence(
     model = persisted.get("model", {})
     model_name = str(model.get("name", "")).lower()
     unet_keys = {"decoder_normalization", "decoder_channels", "decoder_attention_type"}
-    segformer_keys = {"encoder_depth", "decoder_segmentation_channels", "upsampling"}
+    segformer_keys = {
+        "encoder_depth", "decoder_segmentation_channels", "upsampling", "refinement"
+    }
     refinement_keys = {
         "encoder_depth",
         "decoder_segmentation_channels",
@@ -741,11 +779,20 @@ def config_for_persistence(
         _retain_known_relevant_keys(model, known_model_keys, unet_keys)
     elif model_name in {"segformer", "segformer_mit_b3", "segformer_mit_b5"}:
         _retain_known_relevant_keys(model, known_model_keys, segformer_keys)
+        refinement = model.get("refinement")
+        if not isinstance(refinement, dict) or not bool(
+            refinement.get("enabled", False)
+        ):
+            model.pop("refinement", None)
     elif model_name in {
         "segformer_mit_b1_refinement",
         "segformer_mit_b2_refinement",
     }:
         _retain_known_relevant_keys(model, known_model_keys, refinement_keys)
+    elif model_name == "deeplabv3plus_resnet50":
+        _retain_known_relevant_keys(model, known_model_keys, set())
+    elif model_name == "hrnetv2_w32":
+        _retain_known_relevant_keys(model, known_model_keys, set())
     elif model_name in {"deeplabv3_resnet50", "fcn_resnet50"}:
         _retain_known_relevant_keys(model, known_model_keys | {"in_channels"}, set())
 
@@ -771,6 +818,10 @@ def config_for_persistence(
         "multiclass_ce_dice_loci_cldice": {
             "cross_entropy_weight", "dice_weight", "loci_cldice_weight",
             "iterations", "iterations_csv", "static_patch_iterations", "smooth", "cldice_smooth",
+        },
+        "multiclass_adaptive_patch_ce_dice_loci_cldice": {
+            "patch_type_weights", "iterations", "iterations_csv",
+            "static_patch_iterations", "smooth", "cldice_smooth",
         },
         "multiclass_geometry_ce_dice_loci_cldice": {
             "geometry_aware_ce_weight", "dice_weight", "soft_cldice_weight",

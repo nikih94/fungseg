@@ -22,6 +22,9 @@ When documentation and implementation disagree, inspect the code, active YAML co
 ├── FIVES_REMOVAL.md                  # removal checklist for optional FIVES training support
 ├── config.yaml                       # current binary experiment
 ├── multiclass-config.yaml            # multiclass U-Net++/ResNet50 experiment
+├── multiclass-config-HRNet.yaml      # matching multiclass HRNetV2-W32 experiment
+├── multiclass-config-deeplabV3+.yaml # matching multiclass DeepLabV3+/ResNet50 experiment
+├── multiclass-config-segformer.yaml  # matching multiclass SegFormer MiT-B3 experiment
 ├── multiclass-config-1080.yaml       # related 1080-oriented multiclass experiment
 ├── multiclass-segformer-mit-b1-refinement-config.yaml # multiclass MiT-B1 refinement experiment
 ├── multiclass-segformer-mit-b2-refinement-config.yaml # multiclass MiT-B2 refinement experiment
@@ -40,7 +43,8 @@ When documentation and implementation disagree, inspect the code, active YAML co
 │   ├── data/patch_cache.py           # Run-level training and fold-local validation caches
 │   ├── utils/run_resume.py           # Atomic fold-resume state and cleanup helpers
 │   ├── inference/                    # inference, recursive prediction, and evaluation workflows
-│   ├── models/segformer_refinement.py # MiT-B1/B2 full-resolution refinement model
+│   ├── models/hrnet.py               # MMSeg HRNetV2-W32 plus plain FCN-head adapter
+│   ├── models/segformer_refinement.py # MiT-B1/B2/B3 full-resolution refinement model
 │   └── ...                           # data, engine, models, patching, metrics, and utilities
 ├── tests/                            # unit and integration tests
 ├── runs/                             # generated training runs

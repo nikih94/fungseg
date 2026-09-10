@@ -11,9 +11,14 @@ pip install -r requirements.txt
 python -m src.train --config config.yaml
 ```
 
+HRNet support uses MMSegmentation 1.2.2 with `mmcv-lite`. The adapter selectively loads the upstream HRNet and FCNHead modules because MMSegmentation's eager all-model import otherwise requests compiled `mmcv.ops` extensions used only by unrelated architectures. No compiled MMCV installation is required for this plain HRNet path.
+
 The checked-in `config.yaml` is the primary binary U-Net++/ResNet34 experiment. Other maintained configurations are:
 
 - `multiclass-config.yaml`: three classes—background, loci, and inoculum—with U-Net++/ResNet50.
+- `multiclass-config-HRNet.yaml`: the same multiclass experiment settings with an ImageNet-pretrained HRNetV2-W32 backbone and plain FCN segmentation head.
+- `multiclass-config-deeplabV3+.yaml`: the same multiclass experiment settings with DeepLabV3+/ResNet50 and ImageNet encoder weights.
+- `multiclass-config-segformer.yaml`: the same multiclass experiment settings with a SegFormer MiT-B3 model and optional full-resolution refinement enabled.
 - `multiclass-config-1080.yaml`: the related 1080-oriented multiclass U-Net++/ResNet50 experiment.
 - `multiclass-segformer-mit-b1-refinement-config.yaml`: multiclass SegFormer MiT-B1 with shallow full-resolution refinement for fine spatial detail.
 - `multiclass-segformer-mit-b2-refinement-config.yaml`: the otherwise identical refinement experiment using the larger MiT-B2 encoder.
@@ -69,6 +74,9 @@ Optional FIVES retinal-vessel data can be added to training with `data.use_fives
 ```bash
 python -m src.train --config config.yaml
 python -m src.train --config multiclass-config.yaml
+python -m src.train --config multiclass-config-HRNet.yaml
+python -m src.train --config 'multiclass-config-deeplabV3+.yaml'
+python -m src.train --config multiclass-config-segformer.yaml
 python -m src.train --config multiclass-config-1080.yaml
 python -m src.train --config multiclass-segformer-mit-b1-refinement-config.yaml
 python -m src.train --config multiclass-segformer-mit-b2-refinement-config.yaml
@@ -101,6 +109,8 @@ Supported split modes are `csv`, `csv_kfold`, `train_val`, and `kfold`. The defa
 
 All operational settings are in YAML. Read the selected configuration for its patch geometry, foreground filtering, augmentation probabilities, batch size, training duration, loss weights, optimizer rates, scheduler settings, and enabled post-training workflows. These experiment values are intentionally not duplicated in the documentation.
 
+`data.drop_last: true` discards an incomplete final training batch. The DeepLabV3+ experiment enables it because the ASPP global-pooling branch uses BatchNorm and cannot train on a singleton batch; validation and inference batches are unaffected.
+
 Detailed patch behavior is documented in [PATCHING_DESCRIPTION.md](PATCHING_DESCRIPTION.md).
 
 Scaled-context training can enable `patching.train.scaled_context.containment_filter` to remove a smaller scaled crop when a larger retained crop covers at least the configured fraction of its source area. `threshold` controls that fraction, and `preserve_normal_patches: true` protects scale-1 patches so high-resolution supervision is retained. Filtering is per source image and does not affect validation or inference unless separately enabled in their phase settings. `src.patching.explain` reports how many patches this filter removes. Static training caching and training scaled context are mutually exclusive because a fixed `patch_size + overlap` region cannot provide arbitrary source-scale context; configuration loading rejects the combination.
@@ -109,7 +119,7 @@ Scaled-context training can enable `patching.train.scaled_context.containment_fi
 
 Models that expose an encoder can configure separate `optimizer.encoder_lr` and `optimizer.decoder_lr` values to fine-tune the pretrained encoder independently from the decoder and segmentation head. Maintained multiclass experiments use this setup. A mapping-valued `scheduler.min_lr` supplies matching `encoder` and `decoder` floors. The decoder group includes every trainable non-encoder component, such as shallow refinement branches and the segmentation head; exact rates, floors, and scheduler parameters belong in the selected YAML. Other configs can continue using scalar `optimizer.lr` and `scheduler.min_lr`.
 
-The MiT-B1/B2 refinement model retains the standard SegFormer multiscale decoder at quarter resolution and replaces its final direct upsampling head with two lightweight convolutional fusion stages. A shallow input branch supplies half- and full-resolution features so the final logits can retain local morphology and connectivity cues. Its channel widths are configured under `model.shallow_channels`, `model.refine_half_channels`, and `model.refine_full_channels`.
+The SegFormer refinement stage retains the standard multiscale decoder at quarter resolution and replaces its final direct upsampling head with two lightweight convolutional fusion stages. A shallow input branch supplies half- and full-resolution features so the final logits can retain local morphology and connectivity cues. It can be enabled for the MiT-B3 experiment with `model.refinement.enabled`; its channel widths are configured in that optional subsection. The legacy MiT-B1/B2 refinement model names and flat channel keys remain supported.
 
 Training uses stitched full-image validation only. `validation.start_epoch` sets the first validation epoch; earlier epochs are training-only and do not update validation-selected checkpoints or metric-based schedulers. Legacy `validation.fast` mappings are accepted and discarded when old configurations are loaded.
 
@@ -117,7 +127,7 @@ Training uses stitched full-image validation only. `validation.start_epoch` sets
 
 Validation reports stitched Dice, IoU, and fast Zhang hard-clDice alongside diagnostic `val_loss`. The immutable target skeleton is cached per source for the fold, while each stitched prediction is skeletonized once per validation epoch and reused by every hard-clDice-based monitor. For multiclass validation, `val_dice_per_image` is the arithmetic mean of stitched loci and inoculum Dice. Named formulas under `validation.full_image.composite_metrics` expose each metric and its weights; checkpoint and scheduler `monitor` fields reference the resulting `val_<name>`. When `validation.full_image.soft_cldice_foreground_only: true`, every disjoint patch still enters CE and Dice, while differentiable soft-clDice runs only for samples whose target contains loci/class 1 (or positive target pixels in binary mode). Training soft-clDice is unmasked.
 
-Checkpoint creation is controlled by `checkpointing.selections`: each named entry has `enabled`, `filename`, `monitor`, and `mode`, and `checkpointing.primary` identifies the selection used for fold-level summaries and interval-best files. The checked-in multiclass configs enable four hard-mask selections (`best_current.pt`, `best_dice.pt`, `best_low_cldice.pt`, and `best_inoculum_compensated.pt`); binary configs enable `best_current.pt` and `best_dice.pt`. A visible `validation_loss` selection remains disabled by default because `val_loss` is diagnostic. `checkpointing.save_last` and `checkpointing.interval` replace their legacy `train.*` counterparts, which remain load-compatible. Multiclass loss-component logging reuses tensors from the actual loss calculation. `train.compute_hard_cldice_metrics: false` disables expensive per-training-batch CPU skeleton diagnostics without disabling validation hard-clDice. Checked-in `ReduceLROnPlateau` schedulers maximize `val_dice_cldice_per_image`, use an absolute improvement threshold of `0.001`, and remain idle before `validation.start_epoch`. No validation-selected checkpoint exists until the first validation pass completes.
+Checkpoint creation is controlled by `checkpointing.selections`: each named entry has `enabled`, `filename`, `monitor`, and `mode`, and `checkpointing.primary` identifies the selection used for fold-level summaries and interval-best files. `multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` use one `val_balanced` selection for both checkpointing and `ReduceLROnPlateau`; it writes `best_balanced.pt` using `0.5 * Dice_loci + 0.3 * Dice_inoculum + 0.2 * hard-clDice_loci`, and writes the final epoch to `last.pt`. Other experiment YAMLs retain their own selections. `checkpointing.save_last` and `checkpointing.interval` replace their legacy `train.*` counterparts, which remain load-compatible. Multiclass loss-component logging reuses tensors from the actual loss calculation. The adaptive patch loss additionally reports its weighted CE, loci Dice, inoculum Dice, and loci soft-clDice contributions plus the fraction of each target patch type; the four weighted contributions sum to the reported loss. `train.compute_hard_cldice_metrics: false` disables expensive per-training-batch CPU skeleton diagnostics without disabling validation hard-clDice. Checked-in `ReduceLROnPlateau` schedulers use their experiment-specific configured validation monitor, use an absolute improvement threshold of `0.001`, and remain idle before `validation.start_epoch`. No validation-selected checkpoint exists until the first validation pass completes.
 
 CSV test evaluation is stitched with a fixed 50% overlap: its stride is always `patching.patch_size // 2`, regardless of the configured `patching.stride` or `patching.overlap`. Validation uses the same fixed geometry; training, ordinary inference, and recursive inference retain their configured stride.
 
@@ -313,7 +323,7 @@ Runs are written to `runs/<project>_<timestamp>/` and include:
 - an effective `config.yaml` containing the training date and only settings relevant to the selected pipeline;
 - `split_manifest.csv` and `.json`;
 - `run_state.json`, optional `resume_history.json`, `cv_summary.json`, `fold_metrics.csv`, and `epoch_metrics.csv`; epoch rows include `train_duration_seconds` (epoch patch planning, loader lifecycle, and training) and `validation_duration_seconds` (cached/direct patch inference, stitching, and metrics, excluding cache construction and checkpoint writes);
-- one `fold_<n>/` directory per split, containing the enabled `checkpointing.selections` (four in checked-in multiclass configs and two in binary configs), optional `last.pt` and interval-best checkpoints according to `checkpointing.save_last` and `checkpointing.interval`, metric history, `patch_distribution.json` (including FIVES, training-cache, validation-cache, adaptive-iteration, and validation-source diagnostics), TensorBoard logs, and checkpoint manifests; fold metric and manifest CSV/JSON files are refreshed after every completed epoch; and
+- one `fold_<n>/` directory per split, containing the enabled config-specific `checkpointing.selections`, optional `last.pt` and interval-best checkpoints according to `checkpointing.save_last` and `checkpointing.interval`, metric history, `patch_distribution.json` (including FIVES, training-cache, validation-cache, adaptive-iteration, and validation-source diagnostics), TensorBoard logs, and checkpoint manifests; fold metric and manifest CSV/JSON files are refreshed after every completed epoch; and
 - `test-evaluation/` when a CSV-backed test split is evaluated. Checkpoint selections that resolve to the same epoch share one inference under `fold_<n>/epoch_<epoch>/` (or `epoch_<epoch>/` for one fold). Root `checkpoint_comparison.csv` directly compares every fold/checkpoint pair, while `monitor_comparison_summary.csv` reports each monitor’s cross-fold means, population standard deviations, and contributing-fold counts. Per-fold `checkpoint_comparison.csv` files are also written. The existing root `fold_metrics.csv`, `summary.csv`, and `summary.json` remain the cross-fold summary for the configured primary checkpoint.
 - `val-train-set-evaluation/` when train/validation evaluation is run manually; it contains `val_train_set_metrics.csv`, `summary.json`, and split-specific overlays under `overlays/train/` and `overlays/validation/`.
 
@@ -323,7 +333,7 @@ Fold-level and aggregate validation fields describe one consistent best checkpoi
 
 ## Test evaluation
 
-When test evaluation is enabled for a CSV-backed split, training evaluates every available validation-monitor checkpoint selection on held-out CSV test sources. Selections from the same fold and epoch share one inference and state-oriented artifact directory. Comparison CSVs retain one row per monitor mapping and add `evaluation_id`, `canonical_evaluated_checkpoint`, `shared_evaluation`, and `matching_checkpoint_names`; distinct selected epochs are still evaluated separately. The run-level test fields and cross-fold `fold_metrics.csv`/`summary.csv`/`summary.json` describe the configured primary checkpoint (`best_current.pt` in checked-in configs). To evaluate a checkpoint later:
+When test evaluation is enabled for a CSV-backed split, training evaluates every available validation-monitor checkpoint selection on held-out CSV test sources. `test_evaluation.include_last_checkpoint: true` additionally evaluates `last.pt` and requires `checkpointing.save_last: true`; `multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` enable this option. Selections from the same fold and epoch share one inference and state-oriented artifact directory, so a final checkpoint matching a best checkpoint's epoch does not repeat inference. Comparison CSVs retain one row per checkpoint mapping and add `evaluation_id`, `canonical_evaluated_checkpoint`, `shared_evaluation`, and `matching_checkpoint_names`; distinct selected epochs are still evaluated separately. The run-level test fields and cross-fold `fold_metrics.csv`/`summary.csv`/`summary.json` describe the configured primary checkpoint (for example, `multiclass-config.yaml` uses `best_balanced.pt`). To evaluate a checkpoint later:
 
 ```bash
 python -m src.inference.test_evaluation \
@@ -428,13 +438,19 @@ The model factory currently supports:
 
 - `unetplusplus`, `unetplusplus_resnet18`, `unetplusplus_resnet34`, and `unetplusplus_resnet50`;
 - `segformer`, `segformer_mit_b3`, and `segformer_mit_b5`; and
-- `deeplabv3_resnet50` and `fcn_resnet50` baselines.
+- `hrnetv2_w32` using MMSegmentation HRNetV2-W32 with its plain resize-concat FCN head;
+- `deeplabv3plus_resnet50` using SMP DeepLabV3+; and
+- `deeplabv3_resnet50` and `fcn_resnet50` torchvision baselines.
 
-U-Net++ decoder normalization accepts `batchnorm`, `instancenorm`, `layernorm`, or `identity`; attention can be enabled with `decoder_attention_type: scse`. The SegFormer and torchvision models use their own architecture-specific normalization.
+U-Net++ decoder normalization accepts `batchnorm`, `instancenorm`, `layernorm`, or `identity`; attention can be enabled with `decoder_attention_type: scse`. HRNet uses the standard MMSeg SyncBN layers, while the SegFormer, SMP DeepLabV3+, and torchvision models use their own architecture-specific normalization.
 
-`multiclass-config.yaml` and `multiclass-segformer-config.yaml` are independent multiclass experiments. `multiclass-segformer-mit-b3-geometry-config.yaml` is an obsolete compatibility experiment pending removal. They may tune patching, augmentations, losses, optimization, scheduling, and training duration separately; consult the selected YAML for exact values.
+`multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, `multiclass-config-segformer.yaml`, and `multiclass-segformer-config.yaml` are independent multiclass experiments. `multiclass-segformer-mit-b3-geometry-config.yaml` is an obsolete compatibility experiment pending removal. They may tune patching, augmentations, losses, optimization, scheduling, and training duration separately; consult the selected YAML for exact values.
 
-Binary loss names include BCE aliases, `bce_dice`, `bce_dice_cldice`, `tversky`, `cldice`, `soft_cldice`, and `tversky_soft_cldice`. The clDice loss implementations use the paper's differentiable soft skeletonization, while reported hard-mask clDice uses CPU `skimage.morphology.skeletonize(method="zhang")`. Multiclass training supports `multiclass_ce_dice_loci_cldice`: cross-entropy plus foreground Dice plus loci soft-clDice. The `multiclass_geometry_ce_dice_loci_cldice` geometry-weighting loss is obsolete, retained only for compatibility with existing configs and checkpoints, and should not be selected for new experiments. It is planned for later removal.
+Binary loss names include BCE aliases, `bce_dice`, `bce_dice_cldice`, `tversky`, `cldice`, `soft_cldice`, and `tversky_soft_cldice`. The clDice loss implementations use the paper's differentiable soft skeletonization, while reported hard-mask clDice uses CPU `skimage.morphology.skeletonize(method="zhang")`. Multiclass training supports `multiclass_ce_dice_loci_cldice`: cross-entropy plus foreground Dice plus loci soft-clDice.
+
+`multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` select `multiclass_adaptive_patch_ce_dice_loci_cldice`. For each sample independently, it detects whether the transformed target contains loci, inoculum, both, or neither and applies the corresponding `loss.patch_type_weights` formula. CE is a per-patch mean over pixels; loci Dice, inoculum Dice, and loci soft-clDice are per-patch values. Only terms with nonzero configured weights enter a patch loss, and soft-clDice is evaluated only for loci-bearing patches. Final loss is the arithmetic mean of the composed patch losses. Each patch-type row must explicitly contain `cross_entropy`, `dice_loci`, `dice_inoculum`, and `loci_cldice`; its finite, non-negative values must sum to `1.0`. Other multiclass experiment YAMLs retain the ordinary loss.
+
+The `multiclass_geometry_ce_dice_loci_cldice` geometry-weighting loss is obsolete, retained only for compatibility with existing configs and checkpoints, and should not be selected for new experiments. It is planned for later removal.
 
 ## Patch inspection
 

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -299,6 +302,189 @@ class MulticlassCEDiceLociCLDiceLoss(nn.Module):
         soft_cldice_iterations: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.forward_with_components(logits, targets, soft_cldice_iterations)[0]
+
+
+class MulticlassAdaptivePatchLoss(nn.Module):
+    _PATCH_TYPES = (
+        "background_only",
+        "inoculum_only",
+        "loci_only",
+        "loci_and_inoculum",
+    )
+    _TERMS = (
+        "cross_entropy",
+        "dice_loci",
+        "dice_inoculum",
+        "loci_cldice",
+    )
+
+    def __init__(
+        self,
+        patch_type_weights: Mapping[str, Mapping[str, float]] | None,
+        iterations: int = 30,
+        smooth: float = 1e-6,
+        cldice_smooth: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.iterations = iterations
+        self.smooth = smooth
+        self.cldice_smooth = cldice_smooth
+        self.patch_type_weights = self._validate_weights(patch_type_weights)
+
+    @classmethod
+    def _validate_weights(
+        cls,
+        configured: Mapping[str, Mapping[str, float]] | None,
+    ) -> tuple[tuple[float, ...], ...]:
+        if not isinstance(configured, Mapping):
+            raise ValueError("loss.patch_type_weights must be a mapping.")
+        if set(configured) != set(cls._PATCH_TYPES):
+            raise ValueError(
+                "loss.patch_type_weights must contain exactly: "
+                + ", ".join(cls._PATCH_TYPES)
+                + "."
+            )
+
+        rows: list[tuple[float, ...]] = []
+        for patch_type in cls._PATCH_TYPES:
+            values = configured[patch_type]
+            if not isinstance(values, Mapping) or set(values) != set(cls._TERMS):
+                raise ValueError(
+                    f"loss.patch_type_weights.{patch_type} must contain exactly: "
+                    + ", ".join(cls._TERMS)
+                    + "."
+                )
+            row = tuple(float(values[term]) for term in cls._TERMS)
+            if any(not math.isfinite(value) or value < 0.0 for value in row):
+                raise ValueError(
+                    f"loss.patch_type_weights.{patch_type} values must be finite "
+                    "and non-negative."
+                )
+            if not math.isclose(sum(row), 1.0, rel_tol=0.0, abs_tol=1.0e-6):
+                raise ValueError(
+                    f"loss.patch_type_weights.{patch_type} values must sum to 1.0."
+                )
+            rows.append(row)
+        return tuple(rows)
+
+    def _dice_losses(
+        self, probabilities: torch.Tensor, targets: torch.Tensor
+    ) -> torch.Tensor:
+        probabilities = _flatten_batch(probabilities)
+        targets = _flatten_batch(targets)
+        intersection = (probabilities * targets).sum(dim=1)
+        denominator = probabilities.sum(dim=1) + targets.sum(dim=1)
+        return 1.0 - (
+            (2.0 * intersection + self.smooth) / (denominator + self.smooth)
+        )
+
+    def components(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        soft_cldice_iterations: torch.Tensor | None = None,
+        soft_cldice_sample_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        logits = logits.float()
+        targets = targets.long()
+        batch_size = targets.shape[0]
+        ce = F.cross_entropy(logits, targets, reduction="none").reshape(
+            batch_size, -1
+        ).mean(dim=1)
+        probabilities = torch.softmax(logits, dim=1)
+        y_loci = (targets == 1).float().unsqueeze(1)
+        y_inoculum = (targets == 2).float().unsqueeze(1)
+        loci_present = y_loci.reshape(batch_size, -1).any(dim=1)
+        inoculum_present = y_inoculum.reshape(batch_size, -1).any(dim=1)
+        dice_loci = torch.zeros_like(ce)
+        if bool(loci_present.any().item()):
+            dice_loci = dice_loci.scatter(
+                0,
+                loci_present.nonzero(as_tuple=False).flatten(),
+                self._dice_losses(
+                    probabilities[loci_present, 1:2], y_loci[loci_present]
+                ),
+            )
+        dice_inoculum = torch.zeros_like(ce)
+        if bool(inoculum_present.any().item()):
+            dice_inoculum = dice_inoculum.scatter(
+                0,
+                inoculum_present.nonzero(as_tuple=False).flatten(),
+                self._dice_losses(
+                    probabilities[inoculum_present, 2:3],
+                    y_inoculum[inoculum_present],
+                ),
+            )
+
+        selected = loci_present
+        if soft_cldice_sample_mask is not None:
+            selected = selected & soft_cldice_sample_mask.to(
+                device=targets.device, dtype=torch.bool
+            )
+        loci_cldice = torch.zeros_like(ce)
+        if bool(selected.any().item()):
+            iterations = (
+                self.iterations
+                if soft_cldice_iterations is None
+                else soft_cldice_iterations
+            )
+            if isinstance(iterations, torch.Tensor):
+                iterations = iterations[selected]
+            selected_losses = 1.0 - soft_cldice_scores_from_probabilities(
+                probabilities[selected, 1:2],
+                y_loci[selected],
+                iterations=iterations,
+                smooth=self.cldice_smooth,
+            )
+            loci_cldice = loci_cldice.scatter(
+                0, selected.nonzero(as_tuple=False).flatten(), selected_losses
+            )
+
+        patch_type_indices = inoculum_present.long() + (2 * loci_present.long())
+        weights = logits.new_tensor(self.patch_type_weights)[patch_type_indices]
+        weighted_ce = weights[:, 0] * ce
+        weighted_dice_loci = weights[:, 1] * dice_loci
+        weighted_dice_inoculum = weights[:, 2] * dice_inoculum
+        weighted_loci_cldice = weights[:, 3] * loci_cldice
+        parts = {
+            "weighted_cross_entropy": weighted_ce.mean(),
+            "weighted_loci_dice": weighted_dice_loci.mean(),
+            "weighted_inoculum_dice": weighted_dice_inoculum.mean(),
+            "weighted_loci_cldice": weighted_loci_cldice.mean(),
+        }
+        for index, patch_type in enumerate(self._PATCH_TYPES):
+            parts[f"patch_fraction_{patch_type}"] = (
+                patch_type_indices == index
+            ).float().mean()
+        return parts
+
+    def forward_with_components(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        soft_cldice_iterations: torch.Tensor | None = None,
+        soft_cldice_sample_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        parts = self.components(
+            logits, targets, soft_cldice_iterations, soft_cldice_sample_mask
+        )
+        total = sum(parts[name] for name in (
+            "weighted_cross_entropy",
+            "weighted_loci_dice",
+            "weighted_inoculum_dice",
+            "weighted_loci_cldice",
+        ))
+        return total, parts
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        soft_cldice_iterations: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.forward_with_components(
+            logits, targets, soft_cldice_iterations
+        )[0]
 
 
 class MulticlassGeometryCEDiceLociCLDiceLoss(MulticlassCEDiceLociCLDiceLoss):

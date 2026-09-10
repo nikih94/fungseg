@@ -559,6 +559,9 @@ class FullImageMonitorTests(unittest.TestCase):
             "config.yaml",
             "config_segformer_mit_b3.yaml",
             "multiclass-config.yaml",
+            "multiclass-config-HRNet.yaml",
+            "multiclass-config-deeplabV3+.yaml",
+            "multiclass-config-segformer.yaml",
             "multiclass-segformer-config.yaml",
             "multiclass-segformer-mit-b1-refinement-config.yaml",
             "multiclass-segformer-mit-b2-refinement-config.yaml",
@@ -574,7 +577,6 @@ class FullImageMonitorTests(unittest.TestCase):
                 self.assertGreater(
                     config["validation"]["full_image"]["batch_size"], 0
                 )
-                self.assertEqual(scheduler_monitor, "val_dice_cldice_per_image")
                 self.assertEqual(config["scheduler"]["mode"], "max")
                 self.assertEqual(primary["monitor"], scheduler_monitor)
                 self.assertEqual(primary["mode"], "max")

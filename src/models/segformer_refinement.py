@@ -13,8 +13,8 @@ from torch import nn
 from torch.nn import functional as F
 
 
-SUPPORTED_MIT_ENCODERS = {"mit_b1", "mit_b2"}
-MIT_B1_B2_FEATURE_CHANNELS = (64, 128, 320, 512)
+SUPPORTED_MIT_ENCODERS = {"mit_b1", "mit_b2", "mit_b3"}
+MIT_FEATURE_CHANNELS = (64, 128, 320, 512)
 
 
 def _channel_pair(name: str, values: Sequence[int]) -> tuple[int, int]:
@@ -62,7 +62,7 @@ def _refinement_block(
 
 
 class SegformerMitFullResolutionRefinement(nn.Module):
-    """MiT-B1/B2 SegFormer with shallow half/full-resolution refinement."""
+    """MiT-B1/B2/B3 SegFormer with shallow half/full-resolution refinement."""
 
     def __init__(
         self,
@@ -82,7 +82,7 @@ class SegformerMitFullResolutionRefinement(nn.Module):
         if encoder_name not in SUPPORTED_MIT_ENCODERS:
             raise ValueError(
                 "SegformerMitFullResolutionRefinement requires encoder_name "
-                "to be 'mit_b1' or 'mit_b2'."
+                "to be 'mit_b1', 'mit_b2', or 'mit_b3'."
             )
         if encoder_depth != 5:
             raise ValueError(
@@ -111,10 +111,10 @@ class SegformerMitFullResolutionRefinement(nn.Module):
         actual_encoder_channels = tuple(
             int(value) for value in self.encoder.out_channels[-4:]
         )
-        if actual_encoder_channels != MIT_B1_B2_FEATURE_CHANNELS:
+        if actual_encoder_channels != MIT_FEATURE_CHANNELS:
             raise ValueError(
                 f"Unexpected {encoder_name} feature channels: "
-                f"{actual_encoder_channels}; expected {MIT_B1_B2_FEATURE_CHANNELS}."
+                f"{actual_encoder_channels}; expected {MIT_FEATURE_CHANNELS}."
             )
 
         self.decoder = SegformerDecoder(

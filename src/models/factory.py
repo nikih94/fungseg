@@ -78,11 +78,18 @@ def _replace_decoder_layer_norms(module: nn.Module) -> None:
 def build_model(config: dict[str, Any]):
     model_name = config["name"].lower()
     encoder_name = config.get("encoder_name", "resnet18")
+    refinement = config.get("refinement", {})
+    if refinement is None:
+        refinement = {}
+    if not isinstance(refinement, dict):
+        raise ValueError("model.refinement must be a mapping.")
+    refinement_enabled = bool(refinement.get("enabled", False))
 
-    if model_name in {
+    legacy_refinement = model_name in {
         "segformer_mit_b1_refinement",
         "segformer_mit_b2_refinement",
-    }:
+    }
+    if legacy_refinement or refinement_enabled:
         from src.models.segformer_refinement import (
             SegformerMitFullResolutionRefinement,
         )
@@ -91,14 +98,21 @@ def build_model(config: dict[str, Any]):
             "segformer_mit_b1_refinement": "mit_b1",
             "segformer_mit_b2_refinement": "mit_b2",
         }
-        expected_encoder = refinement_encoders[model_name]
+        expected_encoder = refinement_encoders.get(model_name)
         configured_encoder = config.get("encoder_name", expected_encoder)
-        if configured_encoder != expected_encoder:
+        if legacy_refinement and configured_encoder != expected_encoder:
             raise ValueError(
                 f"{model_name} requires encoder_name='{expected_encoder}'."
             )
+        if not legacy_refinement and model_name not in {
+            "segformer",
+            "segformer_mit_b3",
+        }:
+            raise ValueError(
+                "model.refinement.enabled is supported only for SegFormer models."
+            )
         return SegformerMitFullResolutionRefinement(
-            encoder_name=expected_encoder,
+            encoder_name=configured_encoder,
             encoder_weights=config.get("encoder_weights", "imagenet"),
             encoder_depth=int(config.get("encoder_depth", 5)),
             decoder_segmentation_channels=int(
@@ -106,9 +120,17 @@ def build_model(config: dict[str, Any]):
             ),
             in_channels=int(config.get("in_channels", 3)),
             num_classes=int(config.get("num_classes", 3)),
-            shallow_channels=config.get("shallow_channels", [16, 32]),
-            refine_half_channels=config.get("refine_half_channels", [128, 64]),
-            refine_full_channels=config.get("refine_full_channels", [32, 32]),
+            shallow_channels=refinement.get(
+                "shallow_channels", config.get("shallow_channels", [16, 32])
+            ),
+            refine_half_channels=refinement.get(
+                "refine_half_channels",
+                config.get("refine_half_channels", [128, 64]),
+            ),
+            refine_full_channels=refinement.get(
+                "refine_full_channels",
+                config.get("refine_full_channels", [32, 32]),
+            ),
         )
 
     if model_name in {
@@ -162,6 +184,31 @@ def build_model(config: dict[str, Any]):
             classes=config.get("num_classes", 1),
             activation=None,
             upsampling=int(config.get("upsampling", 4)),
+        )
+
+    if model_name == "deeplabv3plus_resnet50":
+        import segmentation_models_pytorch as smp
+
+        return smp.DeepLabV3Plus(
+            encoder_name="resnet50",
+            encoder_weights=config.get("encoder_weights", "imagenet"),
+            in_channels=config.get("in_channels", 3),
+            classes=config.get("num_classes", 1),
+            activation=None,
+        )
+
+    if model_name == "hrnetv2_w32":
+        from src.models.hrnet import MMSegHRNetV2W32
+
+        configured_encoder = config.get("encoder_name", "hrnetv2_w32")
+        if configured_encoder != "hrnetv2_w32":
+            raise ValueError(
+                "hrnetv2_w32 requires encoder_name='hrnetv2_w32'."
+            )
+        return MMSegHRNetV2W32(
+            in_channels=int(config.get("in_channels", 3)),
+            num_classes=int(config.get("num_classes", 3)),
+            encoder_weights=config.get("encoder_weights", "imagenet"),
         )
 
     if model_name == "deeplabv3_resnet50":

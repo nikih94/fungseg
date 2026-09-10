@@ -59,6 +59,7 @@ SOFT_CLDICE_LOSS_NAMES = {
     "tversky_soft_cldice",
     "tversky_softcldice",
     "multiclass_ce_dice_loci_cldice",
+    "multiclass_adaptive_patch_ce_dice_loci_cldice",
     "multiclass_geometry_ce_dice_loci_cldice",
 }
 
@@ -279,6 +280,53 @@ def checkpoint_selection_from_history(
     return int(selected["epoch"]), float(selected[monitor])
 
 
+def checkpoint_test_selections(
+    fold_dir: Path,
+    history: list[dict],
+    checkpoint_specs: list[tuple[str, str, str, str]],
+    *,
+    include_last_checkpoint: bool,
+) -> list[dict]:
+    """Resolve configured best checkpoints and the optional final checkpoint."""
+    selections: list[dict] = []
+    for checkpoint_name, monitor, mode, _ in checkpoint_specs:
+        checkpoint_path = fold_dir / checkpoint_name
+        if not checkpoint_path.is_file():
+            raise RuntimeError(
+                f"Expected validation checkpoint was not saved: {checkpoint_path}"
+            )
+        selected_epoch, selected_value = checkpoint_selection_from_history(
+            history, monitor, mode
+        )
+        selections.append({
+            "checkpoint_name": checkpoint_name,
+            "checkpoint_path": checkpoint_path,
+            "selection_monitor": monitor,
+            "selection_mode": mode,
+            "selection_epoch": selected_epoch,
+            "selection_value": selected_value,
+        })
+
+    if include_last_checkpoint:
+        checkpoint_path = fold_dir / "last.pt"
+        if not checkpoint_path.is_file():
+            raise RuntimeError(
+                f"Expected final checkpoint was not saved: {checkpoint_path}"
+            )
+        if not history:
+            raise RuntimeError("No training history is available for last.pt.")
+        final_epoch = max(int(row["epoch"]) for row in history)
+        selections.append({
+            "checkpoint_name": "last.pt",
+            "checkpoint_path": checkpoint_path,
+            "selection_monitor": "epoch",
+            "selection_mode": "last",
+            "selection_epoch": final_epoch,
+            "selection_value": float(final_epoch),
+        })
+    return selections
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train fungi segmentation with grouped cross-validation.")
     source = parser.add_mutually_exclusive_group()
@@ -416,6 +464,7 @@ def make_loader(
     shuffle: bool,
     persistent_workers: bool,
     prefetch_factor: int | None,
+    drop_last: bool = False,
 ) -> DataLoader:
     loader_kwargs = {
         "dataset": dataset,
@@ -423,6 +472,7 @@ def make_loader(
         "shuffle": shuffle,
         "num_workers": num_workers,
         "pin_memory": pin_memory,
+        "drop_last": drop_last,
     }
     if num_workers > 0:
         loader_kwargs["persistent_workers"] = persistent_workers
@@ -703,6 +753,9 @@ def main() -> None:
     checkpoint_test_results: list[dict] = []
     checkpoint_comparison_summary: list[dict] = []
     configured_checkpoint_specs = best_checkpoint_specs(config["checkpointing"])
+    include_last_checkpoint = bool(
+        config.get("test_evaluation", {}).get("include_last_checkpoint", False)
+    )
     primary_checkpoint_name = str(
         config["checkpointing"]["selections"][
             config["checkpointing"]["primary"]
@@ -733,7 +786,10 @@ def main() -> None:
                 run_dir,
                 completed_fold,
                 test_required,
-                [filename for filename, _, _, _ in configured_checkpoint_specs],
+                [
+                    *[filename for filename, _, _, _ in configured_checkpoint_specs],
+                    *(["last.pt"] if include_last_checkpoint else []),
+                ],
             )
         first_incomplete = len(completed_folds)
         removed = clean_incomplete_folds(run_dir, first_incomplete, total_folds)
@@ -1130,6 +1186,7 @@ def main() -> None:
                     if data_cfg.get("prefetch_factor") is not None
                     else None
                 ),
+                drop_last=bool(data_cfg.get("drop_last", False)),
             )
 
 
@@ -1192,19 +1249,12 @@ def main() -> None:
                 if total_folds > 1
                 else evaluation_root
             )
-            selections: list[dict] = []
-            for checkpoint_name, monitor, mode, _ in configured_checkpoint_specs:
-                checkpoint_path = fold_dir / checkpoint_name
-                if not checkpoint_path.is_file():
-                    raise RuntimeError(f"Expected validation checkpoint was not saved: {checkpoint_path}")
-                selected_epoch, selected_value = checkpoint_selection_from_history(
-                    fold_result["history"], monitor, mode
-                )
-                selections.append({
-                    "checkpoint_name": checkpoint_name, "checkpoint_path": checkpoint_path,
-                    "selection_monitor": monitor, "selection_mode": mode,
-                    "selection_epoch": selected_epoch, "selection_value": selected_value,
-                })
+            selections = checkpoint_test_selections(
+                Path(fold_dir),
+                fold_result["history"],
+                configured_checkpoint_specs,
+                include_last_checkpoint=include_last_checkpoint,
+            )
 
             by_epoch: dict[int, list[dict]] = {}
             for selection in selections:

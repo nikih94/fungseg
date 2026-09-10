@@ -4,11 +4,97 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import yaml
+
 from src.train import segmentation_summary_metadata
 from src.utils.config import config_for_persistence, load_config, resolve_mask_dir
 
 
 class ConfigTests(unittest.TestCase):
+    def test_deeplabv3plus_config_is_exact_model_variant(self) -> None:
+        base = yaml.safe_load(Path("multiclass-config.yaml").read_text(encoding="utf-8"))
+        deeplab = yaml.safe_load(
+            Path("multiclass-config-deeplabV3+.yaml").read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(deeplab.pop("model"), {
+            "name": "deeplabv3plus_resnet50",
+            "in_channels": 3,
+            "num_classes": 3,
+            "encoder_name": "resnet50",
+            "encoder_weights": "imagenet",
+        })
+        base.pop("model")
+        self.assertTrue(deeplab["data"].pop("drop_last"))
+        self.assertEqual(deeplab, base)
+
+        persisted = config_for_persistence(
+            load_config("multiclass-config-deeplabV3+.yaml")
+        )
+        self.assertTrue(persisted["data"]["drop_last"])
+        for key in (
+            "decoder_normalization",
+            "decoder_channels",
+            "decoder_attention_type",
+            "refinement",
+            "shallow_channels",
+            "refine_half_channels",
+            "refine_full_channels",
+        ):
+            self.assertNotIn(key, persisted["model"])
+
+    def test_hrnet_config_is_exact_model_variant(self) -> None:
+        base = yaml.safe_load(Path("multiclass-config.yaml").read_text(encoding="utf-8"))
+        hrnet = yaml.safe_load(
+            Path("multiclass-config-HRNet.yaml").read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(hrnet.pop("model"), {
+            "name": "hrnetv2_w32",
+            "in_channels": 3,
+            "num_classes": 3,
+            "encoder_name": "hrnetv2_w32",
+            "encoder_weights": "imagenet",
+        })
+        base.pop("model")
+        self.assertEqual(hrnet, base)
+
+        persisted = config_for_persistence(
+            load_config("multiclass-config-HRNet.yaml")
+        )
+        self.assertEqual(persisted["model"], {
+            "name": "hrnetv2_w32",
+            "in_channels": 3,
+            "num_classes": 3,
+            "encoder_name": "hrnetv2_w32",
+            "encoder_weights": "imagenet",
+        })
+
+    def test_segformer_b3_config_is_exact_model_variant(self) -> None:
+        base = yaml.safe_load(Path("multiclass-config.yaml").read_text(encoding="utf-8"))
+        segformer = yaml.safe_load(
+            Path("multiclass-config-segformer.yaml").read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(segformer.pop("model"), {
+            "name": "segformer_mit_b3",
+            "in_channels": 3,
+            "num_classes": 3,
+            "encoder_name": "mit_b3",
+            "encoder_weights": "imagenet",
+            "encoder_depth": 5,
+            "decoder_segmentation_channels": 256,
+            "upsampling": 4,
+            "refinement": {
+                "enabled": True,
+                "shallow_channels": [16, 32],
+                "refine_half_channels": [128, 64],
+                "refine_full_channels": [32, 32],
+            },
+        })
+        base.pop("model")
+        self.assertEqual(segformer, base)
+
     def test_evaluation_only_join_masks_are_retained_for_test_evaluation(self) -> None:
         config = load_config("multiclass-config.yaml")
 
@@ -37,17 +123,59 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertEqual(
             config["scheduler"]["monitor"],
-            "val_dice_cldice_per_image",
+            "val_balanced",
         )
         self.assertEqual(config["scheduler"]["mode"], "max")
         self.assertEqual(config["scheduler"]["threshold"], 0.001)
         self.assertEqual(config["scheduler"]["threshold_mode"], "abs")
         self.assertFalse(config["checkpointing"]["interval"]["enabled"])
-        self.assertFalse(config["checkpointing"]["save_last"])
-        self.assertFalse(
-            config["checkpointing"]["selections"]["validation_loss"]["enabled"]
+        self.assertTrue(config["checkpointing"]["save_last"])
+        self.assertTrue(config["test_evaluation"]["include_last_checkpoint"])
+        self.assertEqual(
+            set(config["validation"]["full_image"]["composite_metrics"]),
+            {"balanced"},
+        )
+        self.assertEqual(
+            config["validation"]["full_image"]["composite_metrics"]["balanced"]
+            ["weights"],
+            {
+                "dice_loci_per_image": 0.5,
+                "dice_inoculum_per_image": 0.3,
+                "cldice_per_image": 0.2,
+            },
+        )
+        self.assertEqual(config["checkpointing"]["primary"], "balanced")
+        self.assertEqual(
+            {
+                name: (entry["filename"], entry["monitor"])
+                for name, entry in config["checkpointing"]["selections"].items()
+                if entry["enabled"]
+            },
+            {"balanced": ("best_balanced.pt", "val_balanced")},
         )
         self.assertFalse(config["qualitative_evaluation"]["enabled"])
+
+    def test_last_checkpoint_test_evaluation_requires_saved_last(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.yaml"
+            config_path.write_text(
+                "checkpointing:\n"
+                "  primary: current\n"
+                "  save_last: false\n"
+                "  selections:\n"
+                "    current:\n"
+                "      enabled: true\n"
+                "      filename: best.pt\n"
+                "      monitor: val_dice_per_image\n"
+                "      mode: max\n"
+                "test_evaluation:\n"
+                "  include_last_checkpoint: true\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "requires checkpointing.save_last: true"
+            ):
+                load_config(config_path)
 
 
     def test_b2_refinement_config_persists_only_its_model_options(self) -> None:
@@ -260,6 +388,8 @@ class ConfigTests(unittest.TestCase):
             "config.yaml",
             "config_segformer_mit_b3.yaml",
             "multiclass-config.yaml",
+            "multiclass-config-HRNet.yaml",
+            "multiclass-config-deeplabV3+.yaml",
             "multiclass-segformer-config.yaml",
             "multiclass-segformer-mit-b1-refinement-config.yaml",
             "multiclass-segformer-mit-b2-refinement-config.yaml",

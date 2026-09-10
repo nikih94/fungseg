@@ -8,6 +8,7 @@ from src.losses.combined import (
     BCEDiceLoss,
     BCEDiceSoftCLDiceLoss,
     CLDiceLoss,
+    MulticlassAdaptivePatchLoss,
     MulticlassCEDiceLociCLDiceLoss,
     MulticlassGeometryCEDiceLociCLDiceLoss,
     SoftCLDiceLoss,
@@ -18,6 +19,13 @@ from src.losses.combined import (
 
 def build_loss(config: dict[str, Any]):
     loss_name = config["name"].lower()
+    if loss_name == "multiclass_adaptive_patch_ce_dice_loci_cldice":
+        return MulticlassAdaptivePatchLoss(
+            patch_type_weights=config.get("patch_type_weights"),
+            iterations=int(config.get("iterations", 30)),
+            smooth=float(config.get("smooth", 1e-6)),
+            cldice_smooth=float(config.get("cldice_smooth", 1.0)),
+        )
     if loss_name == "multiclass_geometry_ce_dice_loci_cldice":
         return MulticlassGeometryCEDiceLociCLDiceLoss(
             geometry_aware_ce_weight=float(config.get("geometry_aware_ce_weight", 0.25)),

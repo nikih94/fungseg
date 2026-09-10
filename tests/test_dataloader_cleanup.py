@@ -57,6 +57,20 @@ class _AugmentedWorkerDataset(Dataset):
 
 
 class DataLoaderCleanupTests(unittest.TestCase):
+    def test_drop_last_removes_singleton_training_batch(self) -> None:
+        loader = make_loader(
+            dataset=list(range(5)),
+            batch_size=4,
+            num_workers=0,
+            pin_memory=False,
+            shuffle=False,
+            persistent_workers=False,
+            prefetch_factor=None,
+            drop_last=True,
+        )
+
+        self.assertEqual([batch.tolist() for batch in loader], [[0, 1, 2, 3]])
+
     def test_shutdown_dataloader_stops_cached_persistent_iterator(self) -> None:
         loader = _FakeLoader()
         iterator = loader._iterator

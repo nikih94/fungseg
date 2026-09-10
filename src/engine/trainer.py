@@ -624,6 +624,14 @@ class Trainer:
                         "geometry_aware_ce": "geometry_aware_cross_entropy",
                         "dice": "multiclass_dice_loss",
                         "loci_cldice": "loci_soft_cldice_loss",
+                        "weighted_cross_entropy": "weighted_cross_entropy",
+                        "weighted_loci_dice": "weighted_loci_dice_loss",
+                        "weighted_inoculum_dice": "weighted_inoculum_dice_loss",
+                        "weighted_loci_cldice": "weighted_loci_soft_cldice_loss",
+                        "patch_fraction_background_only": "patch_fraction_background_only",
+                        "patch_fraction_inoculum_only": "patch_fraction_inoculum_only",
+                        "patch_fraction_loci_only": "patch_fraction_loci_only",
+                        "patch_fraction_loci_and_inoculum": "patch_fraction_loci_and_inoculum",
                     }
                     batch_components = {
                         names[name]: float(value.detach().item())
@@ -1027,6 +1035,14 @@ class Trainer:
                                 "geometry_aware_ce": "geometry_aware_cross_entropy",
                                 "dice": "multiclass_dice_loss",
                                 "loci_cldice": "loci_soft_cldice_loss",
+                                "weighted_cross_entropy": "weighted_cross_entropy",
+                                "weighted_loci_dice": "weighted_loci_dice_loss",
+                                "weighted_inoculum_dice": "weighted_inoculum_dice_loss",
+                                "weighted_loci_cldice": "weighted_loci_soft_cldice_loss",
+                                "patch_fraction_background_only": "patch_fraction_background_only",
+                                "patch_fraction_inoculum_only": "patch_fraction_inoculum_only",
+                                "patch_fraction_loci_only": "patch_fraction_loci_only",
+                                "patch_fraction_loci_and_inoculum": "patch_fraction_loci_and_inoculum",
                             }
                             for name, value in computed_parts.items():
                                 if name not in component_names:

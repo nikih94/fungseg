@@ -1,8 +1,13 @@
 albumentations>=1.4.0
+ftfy>=6.1.1
 matplotlib>=3.8.0
+mmcv-lite>=2.0.0,<2.2.0
+mmengine>=0.7.4,<1.0.0
+mmsegmentation==1.2.2
 numpy>=1.26.0
 Pillow>=10.0.0
 PyYAML>=6.0.0
+regex>=2023.0.0
 scikit-learn>=1.4.0
 scikit-image>=0.22.0
 scipy>=1.11.0
