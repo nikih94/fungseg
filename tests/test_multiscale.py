@@ -10,7 +10,9 @@ import numpy as np
 import yaml
 from PIL import Image
 
+from src.data.folds import SplitDefinition
 from src.patching.core import _filter_contained_patch_records
+from src.patching.explain import _train_background_selection_counts
 
 from src.patching import (
     OriginalImageRecord,
@@ -109,7 +111,7 @@ class DynamicPatchingTests(unittest.TestCase):
                     "random_offset": {"enabled": False},
                     "background_only": {
                         "enabled": True,
-                        "percentage_of_foreground": 5.0,
+                        "percentage_of_background": 40.0,
                     },
                     "scaled_context": {"enabled": False},
                 },
@@ -125,10 +127,10 @@ class DynamicPatchingTests(unittest.TestCase):
             source_records = [
                 record for record in first if record.source_id == source_name
             ]
-            self.assertEqual(len(source_records), 21)
+            self.assertEqual(len(source_records), 22)
             self.assertEqual(
                 sum(record.is_background_only for record in source_records),
-                1,
+                2,
             )
             self.assertEqual(
                 sum(not record.is_background_only for record in source_records),
@@ -165,7 +167,7 @@ class DynamicPatchingTests(unittest.TestCase):
                     "random_offset": {"enabled": False},
                     "background_only": {
                         "enabled": True,
-                        "percentage_of_foreground": 0.0,
+                        "percentage_of_background": 0.0,
                     },
                     "scaled_context": {"enabled": False},
                 },
@@ -280,6 +282,35 @@ class DynamicPatchingTests(unittest.TestCase):
         self.assertEqual(scaled.shape, (256, 256))
         self.assertGreater(int((scaled > 127).sum()), 0)
 
+    def test_explain_train_background_percentage_comparison(self) -> None:
+        def background(source_id: str, index: int) -> PatchRecord:
+            return PatchRecord(
+                source_id=source_id,
+                image_path=Path(f"{source_id}.tif"),
+                mask_path=Path(f"{source_id}.png"),
+                x=index,
+                y=0,
+                patch_size=256,
+                is_background_only=True,
+            )
+
+        candidates = (
+            [background("train_a.tif", index) for index in range(20)]
+            + [background("train_b.tif", index) for index in range(4)]
+            + [background("validation.tif", index) for index in range(100)]
+        )
+        split = SplitDefinition(
+            train_sources=["train_a.tif", "train_b.tif"],
+            val_sources=["validation.tif"],
+            test_sources=[],
+        )
+
+        self.assertEqual(
+            _train_background_selection_counts(candidates, split),
+            [(5.0, 2), (10.0, 3), (15.0, 4), (20.0, 5), (25.0, 6)],
+        )
+        self.assertEqual(_train_background_selection_counts(candidates, None), [])
+
     def test_explain_cli_runs_on_tiny_dataset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -292,13 +323,23 @@ class DynamicPatchingTests(unittest.TestCase):
             mask[256:, 256:] = 0
             Image.fromarray(image).save(images_dir / "sample.tif")
             Image.fromarray(mask).save(masks_dir / "sample.png")
+            for source_id in ("validation", "test"):
+                Image.fromarray(image).save(images_dir / f"{source_id}.tif")
+                Image.fromarray(np.ones_like(mask) * 255).save(
+                    masks_dir / f"{source_id}.png"
+                )
+            split_csv = root / "splits.csv"
+            split_csv.write_text(
+                "filename,split\nsample.tif,train\nvalidation.tif,validation\ntest.tif,test\n",
+                encoding="utf-8",
+            )
             config_path = root / "config.yaml"
             patching_config = yaml.safe_load(yaml.safe_dump(PATCHING_CONFIG))
             patching_config["train"]["scaled_context"]["max_scale"] = 4.0
             patching_config["filter_empty_patches"] = True
             patching_config["train"]["background_only"] = {
                 "enabled": True,
-                "percentage_of_foreground": 5.0,
+                "percentage_of_background": 5.0,
             }
             config = {
                 "project": {"name": "test"},
@@ -315,6 +356,7 @@ class DynamicPatchingTests(unittest.TestCase):
                 },
                 "patching": patching_config,
                 "train": {"seed": 7},
+                "split": {"mode": "csv", "csv_path": str(split_csv)},
             }
             config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
@@ -348,11 +390,14 @@ class DynamicPatchingTests(unittest.TestCase):
                     (256, 348)
                 )
 
-        self.assertIn("Images matched: 1", result.stdout)
+        self.assertIn("Images matched: 3", result.stdout)
         self.assertIn("Scaled-context patches:", result.stdout)
         self.assertIn("Containment filter:", result.stdout)
         self.assertIn("Containment-filtered patches:", result.stdout)
         self.assertIn("Background-only patches: 1", result.stdout)
+        self.assertIn("percentage_of_background=5.0%", result.stdout)
+        self.assertIn("Background-only patches selected: 1", result.stdout)
+        self.assertIn("sample.tif: 1 -> 1", result.stdout)
         self.assertIn("background", result.stdout)
         self.assertIn("Patches by source and source-crop resolution:", result.stdout)
         self.assertIn("<=256", result.stdout)
@@ -360,6 +405,12 @@ class DynamicPatchingTests(unittest.TestCase):
         self.assertIn("percent", result.stdout)
         self.assertIn("100.0%", result.stdout)
         self.assertEqual(background_outline_pixel, (31, 119, 180))
+        comparison = result.stdout.split(
+            "Train split background-only selection comparison:\n", maxsplit=1
+        )[1]
+        for percentage in (5.0, 10.0, 15.0, 20.0, 25.0):
+            self.assertRegex(comparison, rf"{percentage:.1f}%\s+1")
+        self.assertTrue(result.stdout.rstrip().endswith("1"))
 
 
 if __name__ == "__main__":

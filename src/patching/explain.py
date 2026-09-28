@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import tempfile
 from collections import Counter
 from copy import deepcopy
@@ -10,6 +11,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from src.utils.io import load_rgb_image
 from src.data.discovery import discover_image_mask_pairs
 from src.data.patch_cache import (
     build_epoch_training_crop_records,
@@ -232,6 +234,51 @@ def _print_split_resolution_tables(
         )
 
 
+def _train_background_selection_counts(
+    candidates: list[PatchRecord],
+    split: SplitDefinition | None,
+    percentages: tuple[float, ...] = (5.0, 10.0, 15.0, 20.0, 25.0),
+) -> list[tuple[float, int]]:
+    """Return hypothetical train-only quotas using the production per-source rule."""
+    if split is None:
+        return []
+
+    train_sources = set(split.train_sources)
+    available = Counter(
+        record.source_id
+        for record in candidates
+        if record.source_id in train_sources and record.is_background_only
+    )
+    return [
+        (
+            percentage,
+            sum(
+                min(
+                    count,
+                    max(1, math.ceil(count * percentage / 100.0)),
+                )
+                for count in available.values()
+            ),
+        )
+        for percentage in percentages
+    ]
+
+
+def _print_train_background_selection_comparison(
+    candidates: list[PatchRecord],
+    split: SplitDefinition | None,
+) -> None:
+    counts = _train_background_selection_counts(candidates, split)
+    if not counts:
+        return
+
+    print()
+    print("Train split background-only selection comparison:")
+    print("  percentage_of_background  selected_patches")
+    for percentage, selected_count in counts:
+        print(f"  {percentage:>23.1f}%  {selected_count:>16}")
+
+
 def _print_summary(
     original_records: list[OriginalImageRecord],
     candidates: list[PatchRecord],
@@ -284,8 +331,8 @@ def _print_summary(
     print(
         "Background-only retention: "
         f"enabled={bool(background_config.get('enabled', False))} "
-        "percentage_of_foreground="
-        f"{float(background_config.get('percentage_of_foreground', 0.0)):.1f}%"
+        "percentage_of_background="
+        f"{float(background_config.get('percentage_of_background', 0.0)):.1f}%"
     )
     print(f"Base candidate patches: {len(candidates)}")
     print(f"Patches kept: {len(kept)}")
@@ -295,6 +342,20 @@ def _print_summary(
     print(f"Normal patches: {labels.get('normal', 0)}")
     print(f"Scaled-context patches: {labels.get('scaled_context', 0)}")
     print(f"Background-only patches: {background_count}")
+    available = Counter(
+        record.source_id for record in candidates if record.is_background_only
+    )
+    selected = Counter(
+        record.source_id for record in kept if record.is_background_only
+    )
+    print(f"Background-only candidates available: {sum(available.values())}")
+    print(f"Background-only patches selected: {background_count}")
+    print("Background selection by source (available -> selected):")
+    for record in original_records:
+        print(
+            f"  {record.source_id}: {available[record.source_id]}"
+            f" -> {selected[record.source_id]}"
+        )
     print(
         "Scale stats: "
         f"min={stats['min']:.4f} max={stats['max']:.4f} mean={stats['mean']:.4f} "
@@ -323,7 +384,7 @@ def _draw_overlay(
     seed: int,
     static_records: list | None = None,
 ) -> None:
-    image = Image.open(record.image_path).convert("RGB")
+    image = Image.fromarray(load_rgb_image(record.image_path))
     scaled_count = sum(1 for item in records if item.scale_label == "scaled_context")
     background_count = sum(item.is_background_only for item in records)
     scaled_percent = (100.0 * scaled_count / len(records)) if records else 0.0
@@ -494,6 +555,7 @@ def main() -> None:
     if diagnostics["missing_images"]:
         print(f"Warning: found {len(diagnostics['missing_images'])} masks without matching images")
 
+    _print_train_background_selection_comparison(candidates, split)
 
 if __name__ == "__main__":
     main()

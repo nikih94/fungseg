@@ -11,13 +11,30 @@ from src.patching import OriginalImageRecord
 
 
 def required_soft_skeleton_iterations(mask: np.ndarray) -> int:
-    """Return the last useful soft-skeleton erosion for a crisp binary mask."""
+    """Bound useful erosions of this exact 2D target under production pooling.
+
+    Negative max pooling ignores out-of-bounds neighbors. Only background inside
+    the mask seeds erosion, so do not pad the distance transform with zeros.
+    All-foreground masks are stationary and produce an empty soft skeleton at
+    every iteration; they need no additional target erosions.
+    """
     binary = np.asarray(mask, dtype=bool)
-    if not bool(binary.any()):
+    if binary.ndim != 2:
+        raise ValueError("Soft-skeleton iteration bounds require a 2D mask.")
+    if not bool(binary.any()) or bool(binary.all()):
         return 0
-    padded = np.pad(binary, 1, mode="constant", constant_values=False)
-    maximum_distance = int(distance_transform_cdt(padded, metric="taxicab").max())
+    maximum_distance = int(distance_transform_cdt(binary, metric="taxicab").max())
     return max(0, maximum_distance - 1)
+
+
+def training_soft_skeleton_iterations(
+    mask: np.ndarray, *, margin: int, round_up_to: int,
+) -> int:
+    """Apply the configured safety margin and bucket to an exact loss target."""
+    if margin < 0 or round_up_to <= 0:
+        raise ValueError("Iteration margin must be non-negative and round_up_to positive.")
+    adjusted = required_soft_skeleton_iterations(mask) + margin
+    return ((adjusted + round_up_to - 1) // round_up_to) * round_up_to
 
 
 def load_training_iteration_rows(path: str | Path) -> list[dict[str, str]]:

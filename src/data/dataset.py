@@ -9,6 +9,7 @@ from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from torch.utils.data import Dataset
 
+from src.utils.io import load_rgb_image
 from src.patching import PatchRecord, crop_scaled_image_patch, crop_scaled_mask_patch
 
 
@@ -156,8 +157,7 @@ class SegmentationPatchDataset(Dataset):
     def __getitem__(self, index: int) -> dict[str, Any]:
         record = self.records[index]
 
-        with Image.open(record.image_path) as image:
-            image_array = np.array(image.convert("RGB"))
+        image_array = load_rgb_image(record.image_path)
 
         mask_arrays: dict[str, np.ndarray] = {}
         if self.segmentation_mode == "multiclass":

@@ -109,7 +109,12 @@ def loss_component_metrics(
             logits, targets, soft_cldice_iterations
         )
         names = {
+            "cross_entropy": "cross_entropy",
+            "focal": "focal",
+            "loci_tversky": "loci_tversky_loss",
+            "weighted_loci_tversky": "weighted_loci_tversky_loss",
             "weighted_cross_entropy": "weighted_cross_entropy",
+            "weighted_focal": "weighted_focal",
             "weighted_loci_dice": "weighted_loci_dice_loss",
             "weighted_inoculum_dice": "weighted_inoculum_dice_loss",
             "weighted_loci_cldice": "weighted_loci_soft_cldice_loss",

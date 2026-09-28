@@ -22,6 +22,14 @@ def build_loss(config: dict[str, Any]):
     if loss_name == "multiclass_adaptive_patch_ce_dice_loci_cldice":
         return MulticlassAdaptivePatchLoss(
             patch_type_weights=config.get("patch_type_weights"),
+            weighting=str(config.get("weighting", "adaptive")),
+            fixed_weights=config.get("fixed_weights"),
+            focal_gamma=float(config.get("focal_gamma", 2.0)),
+            focal_alpha=config.get("focal_alpha"),
+            tversky_alpha=float(config.get("tversky_alpha", 0.3)),
+            tversky_beta=float(config.get("tversky_beta", 0.7)),
+            tversky_smooth=float(config.get("tversky_smooth", 1e-6)),
+            tversky_eps=float(config.get("tversky_eps", 1e-7)),
             iterations=int(config.get("iterations", 30)),
             smooth=float(config.get("smooth", 1e-6)),
             cldice_smooth=float(config.get("cldice_smooth", 1.0)),

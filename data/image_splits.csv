@@ -1,41 +1,41 @@
-filename,split
-IN123 YNA 48h x500 1.tif,train
-IN183 YNA 48h x500 6.tif,train
-IN125 Agar 48h x500 1.tif,train
-IN125 Agar 48h x500 3.tif,train
-IN125 Agar 48h x500 4.tif,train
-IN125 Agar 48h x500 5.tif,train
-IN125 Agar 48h x500 6.tif,train
-IN125 SNA 48h x500 2.tif,train
-IN125 SNA 48h x500 3.tif,train
-IN125 SNA 48h x500 4.tif,train
-IN183 Agar 48h x500 1.tif,train
-IN183 Agar 48h x500 4.tif,train
-IN183 Agar 48h x500 5.tif,train
-IN183 MEA 48h x500 2.tif,train
-IN123 B MEA 48h x500 2.tif,train
-IN183 SNA 48h x500 1.tif,train
-IN183 SNA 48h x500 4.tif,train
-IN183 SNA 48h x500 5.tif,train
-IN183 YNA 48h x500 1.tif,train
-IN183 YNA 48h x500 2.tif,train
-IN183 YNA 48h x500 4.tif,train
-IN123 E 2%A 48h x500 1.tif,train
-IN123 E 2%A 48h x500 2.tif,train
-IN7 Agar 48h x500 1.tif,train
-IN7 F MEA 48h x500 1.tif,train
-IN123 YNA 48h x500 5.tif,train
-IN183 MEA 48h x500 3.tif,train
-IN125 Agar 48h x500 2.tif,validation
-IN183 Agar 48h x500 2.tif,validation
-IN183 SNA 48h x500 3.tif,validation
-IN183 YNA 48h x500 5.tif,validation
-IN123 G SNA 48h x500 2.tif,validation
-IN7 F YNA 48h x500 3.tif,validation
-IN125 SNA 48h x500 5.tif,test
-IN183 Agar 48h x500 3.tif,test
-IN183 SNA 48h x500 2.tif,test
-IN183 YNA 48h x500 3.tif,test
-IN7 D MEA 48h x500 3.tif,test
-IN7 J SNA 48h x500 2.tif,test
-IN123 YNA 48h x500 3.tif,test
+filename,split,strain,medium
+IN123 YNA 48h x500 1.tif,train,IN123,YNA
+IN183 YNA 48h x500 6.tif,train,IN183,YNA
+IN125 Agar 48h x500 1.tif,train,IN125,AGAR
+IN125 Agar 48h x500 3.tif,train,IN125,AGAR
+IN125 Agar 48h x500 4.tif,train,IN125,AGAR
+IN125 Agar 48h x500 5.tif,train,IN125,AGAR
+IN125 Agar 48h x500 6.tif,train,IN125,AGAR
+IN125 SNA 48h x500 2.tif,train,IN125,SNA
+IN125 SNA 48h x500 3.tif,train,IN125,SNA
+IN125 SNA 48h x500 4.tif,train,IN125,SNA
+IN183 Agar 48h x500 1.tif,train,IN183,AGAR
+IN183 Agar 48h x500 4.tif,train,IN183,AGAR
+IN183 Agar 48h x500 5.tif,train,IN183,AGAR
+IN183 MEA 48h x500 2.tif,train,IN183,MEA
+IN123 B MEA 48h x500 2.tif,train,IN123,MEA
+IN183 SNA 48h x500 1.tif,train,IN183,SNA
+IN183 SNA 48h x500 4.tif,train,IN183,SNA
+IN183 SNA 48h x500 5.tif,train,IN183,SNA
+IN183 YNA 48h x500 1.tif,train,IN183,YNA
+IN183 YNA 48h x500 2.tif,train,IN183,YNA
+IN183 YNA 48h x500 4.tif,train,IN183,YNA
+IN123 E 2%A 48h x500 1.tif,train,IN123,AGAR
+IN123 E 2%A 48h x500 2.tif,train,IN123,AGAR
+IN7 Agar 48h x500 1.tif,train,IN7,AGAR
+IN7 F MEA 48h x500 1.tif,train,IN7,MEA
+IN123 YNA 48h x500 5.tif,train,IN123,YNA
+IN183 MEA 48h x500 3.tif,train,IN183,MEA
+IN125 Agar 48h x500 2.tif,validation,IN125,AGAR
+IN183 Agar 48h x500 2.tif,validation,IN183,AGAR
+IN183 SNA 48h x500 3.tif,validation,IN183,SNA
+IN183 YNA 48h x500 5.tif,validation,IN183,YNA
+IN123 G SNA 48h x500 2.tif,validation,IN123,SNA
+IN7 F YNA 48h x500 3.tif,validation,IN7,YNA
+IN125 SNA 48h x500 5.tif,test,IN125,SNA
+IN183 Agar 48h x500 3.tif,test,IN183,AGAR
+IN183 SNA 48h x500 2.tif,test,IN183,SNA
+IN183 YNA 48h x500 3.tif,test,IN183,YNA
+IN7 D MEA 48h x500 3.tif,test,IN7,MEA
+IN7 J SNA 48h x500 2.tif,test,IN7,SNA
+IN123 YNA 48h x500 3.tif,test,IN123,YNA

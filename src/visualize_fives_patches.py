@@ -11,6 +11,7 @@ import numpy as np
 from matplotlib.patches import Rectangle
 from PIL import Image
 
+from src.utils.io import load_rgb_image
 from src.data.fives import build_fives_patch_records, discover_fives_pairs
 from src.patching import PatchRecord, crop_and_pad_array
 from src.utils.config import load_config
@@ -43,8 +44,7 @@ def create_fives_patch_visualization(
     records: list[PatchRecord],
     output_path: Path,
 ) -> Path:
-    with Image.open(image_path) as image:
-        image_array = np.array(image.convert("RGB"))
+    image_array = load_rgb_image(image_path)
     with Image.open(mask_path) as mask:
         mask_array = np.array(mask.convert("L"))
 

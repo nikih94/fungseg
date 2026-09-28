@@ -14,6 +14,8 @@ from PIL import Image
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
+from src.utils.io import load_rgb_image
+from src.data.soft_cldice_iterations import training_soft_skeleton_iterations
 from src.data.dataset import compose_multiclass_mask, get_val_transforms
 from src.data.patch_cache import (
     StaticValidationPatchCache,
@@ -37,6 +39,7 @@ from src.models.wrappers import extract_logits
 from src.patching import OriginalImageRecord, _compute_positions, crop_and_pad_array
 from src.utils.checkpoint import save_checkpoint
 from src.utils.io import save_csv, save_json
+from src.utils.config import normalize_early_stopping_config
 
 
 def best_checkpoint_specs(
@@ -113,7 +116,11 @@ class Trainer:
         default_soft_cldice_iterations: int = 0,
         validation_patch_cache: StaticValidationPatchCache | None = None,
         epoch_metrics_callback: Callable[[dict[str, float]], None] | None = None,
+        early_stopping_config: dict[str, Any] | None = None,
+        refit: bool = False,
     ) -> None:
+        self.refit = refit
+        self.lr_reductions: list[dict] = []
         self.model = model
         self.loss_fn = loss_fn
         self.optimizer = optimizer
@@ -181,6 +188,18 @@ class Trainer:
         self.best_interval_checkpoint_epochs = max(
             1, int(interval_checkpoint_config.get("interval_epochs", 10))
         )
+        explicit_epoch_config = self.checkpointing_config.get(
+            "explicit_epochs", {}
+        )
+        self.explicit_checkpoint_epochs = (
+            set(int(epoch) for epoch in explicit_epoch_config.get("epochs", []))
+            if bool(explicit_epoch_config.get("enabled", False))
+            else set()
+        )
+        self.checkpoint_learning_rate_config = self.checkpointing_config.get(
+            "tracin_learning_rate",
+            {"group_name": "default", "timing": "used_during_epoch"},
+        )
         self.save_last_checkpoint = bool(
             self.checkpointing_config.get("save_last", True)
         )
@@ -213,7 +232,11 @@ class Trainer:
         self.scheduler_monitor = self._normalize_metric_name(
             train_config.get("scheduler_monitor", self.monitor)
         )
+        self.early_stopping_config = normalize_early_stopping_config(early_stopping_config)
         monitored_metrics = {self.monitor}
+        if self.early_stopping_config["enabled"]:
+            name = self.early_stopping_config["monitor"]
+            monitored_metrics.add(name if name.startswith("val_") else f"val_{name}")
         if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
             monitored_metrics.add(self.scheduler_monitor)
         supported_validation_monitors = {
@@ -239,11 +262,19 @@ class Trainer:
                 "validation metrics; unsupported: "
                 + ", ".join(sorted(unsupported_monitors))
             )
-        if not self.enable_per_image_validation:
+        if refit:
+            if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                raise ValueError("Refit requires a scheduler independent of validation.")
+            self.enable_per_image_validation = False
+            self.checkpoint_specs = []
+            self.best_interval_checkpoint_enabled = False
+            self.save_last_checkpoint = False
+            self.early_stopping_config["enabled"] = False
+        if not refit and not self.enable_per_image_validation:
             raise ValueError("Training requires validation.full_image.enabled: true.")
-        if not self.val_original_records:
+        if not refit and not self.val_original_records:
             raise ValueError("Training requires full-image validation records.")
-        if self.per_image_validation_interval != 1:
+        if not refit and self.per_image_validation_interval != 1:
             raise ValueError(
                 "Training requires validation.full_image.interval_epochs: 1."
             )
@@ -261,6 +292,18 @@ class Trainer:
         epochs: int,
         train_loader_factory=None,
     ) -> dict[str, Any]:
+        self.lr_reductions = []
+        stopping = normalize_early_stopping_config(getattr(self, "early_stopping_config", None))
+        stopping_monitor = stopping["monitor"]
+        if not stopping_monitor.startswith("val_"):
+            stopping_monitor = f"val_{stopping_monitor}"
+        stopping_best: float | None = None
+        bad_epochs = 0
+        self.early_stopping_state = {
+            "enabled": stopping["enabled"], "monitor": stopping_monitor,
+            "best_value": None, "best_epoch": None, "bad_epochs": 0,
+            "stopped_epoch": None,
+        }
         best_metric = -math.inf if self.monitor_mode == "max" else math.inf
         interval_best_metric = -math.inf if self.monitor_mode == "max" else math.inf
         interval_index = 0
@@ -268,6 +311,10 @@ class Trainer:
         epoch_rows: list[dict[str, float]] = []
         checkpoint_manifest: dict[str, dict[str, Any]] = {}
         checkpoint_specs = self.checkpoint_specs
+        learning_rate_config = getattr(
+            self, "checkpoint_learning_rate_config",
+            {"group_name": "default", "timing": "used_during_epoch"},
+        )
         best_checkpoint_values = {
             filename: (-math.inf if mode == "max" else math.inf)
             for filename, _, mode, _ in checkpoint_specs
@@ -316,10 +363,24 @@ class Trainer:
                 current_metric = (
                     float(epoch_metrics[self.monitor]) if validation_ran else None
                 )
+                rates_before = self._named_optimizer_rates()
                 if validation_ran or not isinstance(
                     self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
                 ):
                     self._step_scheduler(epoch_metrics)
+                rates_after = self._named_optimizer_rates()
+                if any(rates_after[name] < value for name, value in rates_before.items()):
+                    self.lr_reductions.append({
+                        "epoch": epoch, "before": rates_before, "after": rates_after,
+                    })
+                    save_csv(self.fold_dir / "lr_reductions.csv", [
+                        {"epoch": event["epoch"], **{
+                            f"{when}_{name}": value
+                            for when in ("before", "after")
+                            for name, value in event[when].items()
+                        }} for event in self.lr_reductions
+                    ])
+                    save_json(self.fold_dir / "lr_reductions.json", {"events": self.lr_reductions})
                 if current_metric is not None:
                     current_is_better = (
                         current_metric > best_metric
@@ -354,6 +415,7 @@ class Trainer:
                             epoch,
                             epoch_metrics,
                             self.train_config,
+                            learning_rate_config,
                         )
                         checkpoint_manifest[filename] = (
                             self._checkpoint_manifest_row(
@@ -383,6 +445,7 @@ class Trainer:
                             epoch,
                             epoch_metrics,
                             self.train_config,
+                            learning_rate_config,
                         )
                         checkpoint_manifest[str(interval_path.name)] = self._checkpoint_manifest_row(
                             interval_path,
@@ -391,6 +454,27 @@ class Trainer:
                             epoch_metrics,
                             total_epochs=epochs,
                         )
+
+                if epoch in getattr(self, "explicit_checkpoint_epochs", set()):
+                    explicit_path = self.fold_dir / f"epoch_{epoch:03d}.pt"
+                    save_checkpoint(
+                        explicit_path,
+                        self.model,
+                        self.optimizer,
+                        self.scheduler,
+                        epoch,
+                        epoch_metrics,
+                        self.train_config,
+                        learning_rate_config,
+                    )
+                    checkpoint_manifest[str(explicit_path.name)] = (
+                        self._checkpoint_manifest_row(
+                            explicit_path,
+                            epoch,
+                            "explicit_epoch",
+                            epoch_metrics,
+                        )
+                    )
 
                 if self.save_last_checkpoint:
                     last_path = self.fold_dir / "last.pt"
@@ -402,12 +486,34 @@ class Trainer:
                         epoch,
                         epoch_metrics,
                         self.train_config,
+                        learning_rate_config,
                     )
                     checkpoint_manifest[str(last_path.name)] = self._checkpoint_manifest_row(
                         last_path,
                         epoch,
                         "last",
                         epoch_metrics,
+                    )
+
+                should_stop = False
+                if stopping["enabled"] and validation_ran and epoch >= stopping["start_epoch"]:
+                    value = float(epoch_metrics[stopping_monitor])
+                    improvement = (
+                        stopping_best is None
+                        or (value > stopping_best + stopping["min_delta"]
+                            if stopping["mode"] == "max"
+                            else value < stopping_best - stopping["min_delta"])
+                    )
+                    if improvement:
+                        stopping_best = value
+                        bad_epochs = 0
+                        self.early_stopping_state["best_epoch"] = epoch
+                    else:
+                        bad_epochs += 1
+                    should_stop = bad_epochs >= stopping["patience"]
+                    self.early_stopping_state.update(
+                        best_value=stopping_best, bad_epochs=bad_epochs,
+                        stopped_epoch=epoch if should_stop else None,
                     )
 
                 self._persist_training_progress(
@@ -435,6 +541,14 @@ class Trainer:
                     self._format_optional_metric(epoch_metrics.get("val_cldice_loci_per_image")),
                     self._format_optional_metric(epoch_metrics.get("val_dice_cldice_per_image")),
                 )
+                if should_stop:
+                    self.logger.info(
+                        "Early stopping at epoch %s: %s did not improve by more than %s "
+                        "for %s validation epochs (best=%s at epoch %s).",
+                        epoch, stopping_monitor, stopping["min_delta"], bad_epochs,
+                        stopping_best, self.early_stopping_state["best_epoch"],
+                    )
+                    break
         finally:
             shutdown_dataloader(train_loader)
             cleanup_dataloader_cache(train_loader)
@@ -450,6 +564,16 @@ class Trainer:
             epoch_rows=epoch_rows,
             checkpoint_manifest=checkpoint_manifest,
         )
+        if getattr(self, "refit", False):
+            final_path = self.fold_dir / "final.pt"
+            save_checkpoint(final_path, self.model, self.optimizer, self.scheduler,
+                            epochs, history[-1], self.train_config, learning_rate_config)
+            checkpoint_manifest["final.pt"] = self._checkpoint_manifest_row(
+                final_path, epochs, "final", history[-1])
+            self._persist_training_progress(
+                best_metric=best_metric, history=history, epoch_rows=epoch_rows,
+                checkpoint_manifest=checkpoint_manifest)
+            return {"history": history, "final_epoch": epochs, **history[-1]}
         best_epoch = self._best_epoch(history)
         if best_epoch is None:
             raise RuntimeError("Training completed without a validation epoch.")
@@ -476,14 +600,19 @@ class Trainer:
     ) -> None:
         """Refresh fold artifacts so completed epochs are visible during training."""
         best_epoch = self._best_epoch(history)
+        artifact_history = [self._fold_metric_row(item) for item in history]
         metrics_payload = {
             "best_metric": best_metric if best_epoch is not None else None,
             "monitor": self.monitor,
-            "history": history,
+            "early_stopping": getattr(self, "early_stopping_state", {}),
+            "history": artifact_history,
             "best_epoch": best_epoch,
         }
         save_json(self.fold_dir / "metrics.json", metrics_payload)
-        save_csv(self.fold_dir / "metrics.csv", epoch_rows)
+        save_csv(
+            self.fold_dir / "metrics.csv",
+            [self._fold_metric_row(item) for item in epoch_rows],
+        )
         manifest_rows = sorted(
             checkpoint_manifest.values(),
             key=lambda row: (
@@ -498,6 +627,101 @@ class Trainer:
             self.fold_dir / "checkpoint_manifest.json",
             {"checkpoints": manifest_rows},
         )
+
+    @staticmethod
+    def _fold_metric_row(metrics: dict[str, Any]) -> dict[str, Any]:
+        """Return the concise, presentation-ordered metric view saved per fold."""
+        ordered_names = [
+            "fold",
+            "epoch",
+            "lr",
+            "encoder_lr",
+            "decoder_lr",
+            "train_loss",
+            "train_cross_entropy",
+            "train_focal",
+            "train_loci_tversky_loss",
+            "train_weighted_loci_tversky_loss",
+            "train_bce",
+            "train_geometry_aware_cross_entropy",
+            "train_multiclass_dice_loss",
+            "train_loci_soft_cldice_loss",
+            "train_soft_dice_score",
+            "train_soft_cldice_score",
+            "train_tversky_index",
+            "train_weighted_cross_entropy",
+            "train_weighted_focal",
+            "train_weighted_bce",
+            "train_weighted_loci_dice_loss",
+            "train_weighted_inoculum_dice_loss",
+            "train_weighted_soft_dice_loss",
+            "train_weighted_loci_soft_cldice_loss",
+            "train_weighted_soft_cldice_loss",
+            "train_weighted_tversky_loss",
+            "val_loss",
+            "val_cross_entropy",
+            "val_focal",
+            "val_loci_tversky_loss",
+            "val_weighted_loci_tversky_loss",
+            "val_bce",
+            "val_geometry_aware_cross_entropy",
+            "val_multiclass_dice_loss",
+            "val_loci_soft_cldice_loss",
+            "val_soft_dice_score",
+            "val_soft_cldice_score",
+            "val_tversky_index",
+            "val_weighted_cross_entropy",
+            "val_weighted_focal",
+            "val_weighted_bce",
+            "val_weighted_loci_dice_loss",
+            "val_weighted_inoculum_dice_loss",
+            "val_weighted_soft_dice_loss",
+            "val_weighted_loci_soft_cldice_loss",
+            "val_weighted_soft_cldice_loss",
+            "val_weighted_tversky_loss",
+            "val_balanced",
+            "val_dice_loci_per_image",
+            "val_dice_inoculum_per_image",
+            "val_dice_per_image",
+            "val_dice_macro_foreground_per_image",
+            "val_iou_loci_per_image",
+            "val_iou_inoculum_per_image",
+            "val_iou_per_image",
+            "val_iou_macro_foreground_per_image",
+            "val_precision_loci_per_image",
+            "val_precision_inoculum_per_image",
+            "val_recall_loci_per_image",
+            "val_recall_inoculum_per_image",
+            "val_cldice_loci_per_image",
+            "val_cldice_per_image",
+            "val_dice_join_per_image",
+            "val_iou_join_per_image",
+            "train_patch_fraction_background_only",
+            "train_patch_fraction_inoculum_only",
+            "train_patch_fraction_loci_only",
+            "train_patch_fraction_loci_and_inoculum",
+            "val_patch_fraction_background_only",
+            "val_patch_fraction_inoculum_only",
+            "val_patch_fraction_loci_only",
+            "val_patch_fraction_loci_and_inoculum",
+            "train_duration_seconds",
+            "validation_duration_seconds",
+        ]
+        row = {name: metrics[name] for name in ordered_names if name in metrics}
+        # Preserve config-defined validation composites after the primary score.
+        for name, value in metrics.items():
+            if name.startswith("val_") and name not in row and not any(
+                detail in name
+                for detail in (
+                    "patch_count",
+                    "patch_fraction",
+                    "per_patch",
+                    "macro_resolution",
+                    "join_images",
+                )
+            ):
+                row[name] = value
+        return row
 
     def evaluate(
         self,
@@ -621,10 +845,14 @@ class Trainer:
                 if computed_parts is not None:
                     names = {
                         "cross_entropy": "cross_entropy",
+                        "focal": "focal",
+                        "loci_tversky": "loci_tversky_loss",
+                        "weighted_loci_tversky": "weighted_loci_tversky_loss",
                         "geometry_aware_ce": "geometry_aware_cross_entropy",
                         "dice": "multiclass_dice_loss",
                         "loci_cldice": "loci_soft_cldice_loss",
                         "weighted_cross_entropy": "weighted_cross_entropy",
+                        "weighted_focal": "weighted_focal",
                         "weighted_loci_dice": "weighted_loci_dice_loss",
                         "weighted_inoculum_dice": "weighted_inoculum_dice_loss",
                         "weighted_loci_cldice": "weighted_loci_soft_cldice_loss",
@@ -738,6 +966,12 @@ class Trainer:
         total_cldice = 0.0
         total_dice_loci = 0.0
         total_dice_inoculum = 0.0
+        total_iou_loci = 0.0
+        total_iou_inoculum = 0.0
+        total_precision_loci = 0.0
+        total_precision_inoculum = 0.0
+        total_recall_loci = 0.0
+        total_recall_inoculum = 0.0
         total_join_dice = 0.0
         total_join_iou = 0.0
         num_join_images = 0
@@ -789,8 +1023,7 @@ class Trainer:
                     ]
                     loss_xs = loss_ys = set()
                 else:
-                    with Image.open(record.image_path) as image:
-                        image_array = np.array(image.convert("RGB"))
+                    image_array = load_rgb_image(record.image_path)
                     if self.segmentation_mode == "multiclass":
                         if not record.mask_paths:
                             raise ValueError(
@@ -920,6 +1153,23 @@ class Trainer:
                                 else:
                                     target_tensor = target_tensor[:1]
                                 target_tensor = target_tensor.float()
+                            if (
+                                iteration_value is not None
+                                and tuple(target_tensor.shape[-2:]) != target_patch.shape
+                            ):
+                                # Validation transforms may resize cached targets.
+                                final_target = target_tensor.detach().cpu().numpy().reshape(
+                                    target_tensor.shape[-2:]
+                                )
+                                foreground = (
+                                    final_target == 1
+                                    if self.segmentation_mode == "multiclass" else final_target > 0
+                                )
+                                iteration_value = training_soft_skeleton_iterations(
+                                    foreground,
+                                    margin=validation_patch_cache.iteration_margin,
+                                    round_up_to=validation_patch_cache.iteration_round_up_to,
+                                )
                             batch_loss_indices.append(position_index)
                             batch_targets.append(target_tensor)
                             batch_iteration_values.append(iteration_value)
@@ -1032,10 +1282,14 @@ class Trainer:
                         if computed_parts is not None:
                             component_names = {
                                 "cross_entropy": "cross_entropy",
+                                "focal": "focal",
+                                "loci_tversky": "loci_tversky_loss",
+                                "weighted_loci_tversky": "weighted_loci_tversky_loss",
                                 "geometry_aware_ce": "geometry_aware_cross_entropy",
                                 "dice": "multiclass_dice_loss",
                                 "loci_cldice": "loci_soft_cldice_loss",
                                 "weighted_cross_entropy": "weighted_cross_entropy",
+                                "weighted_focal": "weighted_focal",
                                 "weighted_loci_dice": "weighted_loci_dice_loss",
                                 "weighted_inoculum_dice": "weighted_inoculum_dice_loss",
                                 "weighted_loci_cldice": "weighted_loci_soft_cldice_loss",
@@ -1101,6 +1355,12 @@ class Trainer:
                     )
                     image_dice_loci = image_metrics["dice_loci"]
                     image_dice_inoculum = image_metrics["dice_inoculum"]
+                    image_iou_loci = image_metrics["iou_loci"]
+                    image_iou_inoculum = image_metrics["iou_inoculum"]
+                    image_precision_loci = image_metrics["precision_loci"]
+                    image_precision_inoculum = image_metrics["precision_inoculum"]
+                    image_recall_loci = image_metrics["recall_loci"]
+                    image_recall_inoculum = image_metrics["recall_inoculum"]
                     image_dice = 0.5 * (
                         image_dice_loci + image_dice_inoculum
                     )
@@ -1142,6 +1402,12 @@ class Trainer:
                 if self.segmentation_mode == "multiclass":
                     total_dice_loci += image_dice_loci
                     total_dice_inoculum += image_dice_inoculum
+                    total_iou_loci += image_iou_loci
+                    total_iou_inoculum += image_iou_inoculum
+                    total_precision_loci += image_precision_loci
+                    total_precision_inoculum += image_precision_inoculum
+                    total_recall_loci += image_recall_loci
+                    total_recall_inoculum += image_recall_inoculum
                     total_dice_macro_foreground += image_dice_macro_foreground
                 total_dice += image_dice
                 total_iou += image_iou
@@ -1184,6 +1450,16 @@ class Trainer:
             mean_dice_inoculum = total_dice_inoculum / divisor
             result[f"{stage}_dice_loci_per_image"] = mean_dice_loci
             result[f"{stage}_dice_inoculum_per_image"] = mean_dice_inoculum
+            result[f"{stage}_iou_loci_per_image"] = total_iou_loci / divisor
+            result[f"{stage}_iou_inoculum_per_image"] = total_iou_inoculum / divisor
+            result[f"{stage}_precision_loci_per_image"] = total_precision_loci / divisor
+            result[f"{stage}_precision_inoculum_per_image"] = (
+                total_precision_inoculum / divisor
+            )
+            result[f"{stage}_recall_loci_per_image"] = total_recall_loci / divisor
+            result[f"{stage}_recall_inoculum_per_image"] = (
+                total_recall_inoculum / divisor
+            )
             result[f"{stage}_dice_macro_foreground_per_image"] = (
                 total_dice_macro_foreground / divisor
             )
@@ -1306,6 +1582,10 @@ class Trainer:
             % self.per_image_validation_interval
             == 0
         )
+
+    def _named_optimizer_rates(self) -> dict[str, float]:
+        return {group.get("group_name", "default"): float(group["lr"])
+                for group in self.optimizer.param_groups}
 
     def _step_scheduler(self, epoch_metrics: dict[str, float]) -> None:
         if self.scheduler is None:

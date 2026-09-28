@@ -50,7 +50,7 @@ patching:
       max_fraction_of_patch: 0.5
     background_only:
       enabled: true
-      percentage_of_foreground: 10.0
+      percentage_of_background: 15.0
     scaled_context:
       enabled: false
       probability: 0.4
@@ -82,9 +82,9 @@ validation:
     composite_metrics:
       balanced:
         weights:
-          dice_loci_per_image: 0.5
-          dice_inoculum_per_image: 0.3
-          cldice_per_image: 0.2
+          dice_loci_per_image: 0.3333333333333333
+          dice_inoculum_per_image: 0.3333333333333333
+          cldice_per_image: 0.3333333333333333
     soft_cldice_foreground_only: true
 
 
@@ -127,9 +127,8 @@ cv:
   random_state: 42
 
 split:
-  mode: csv_kfold #csv #, csv_kfold, train_val, or kfold
+  mode: csv # csv, csv_kfold, or kfold
   csv_path: data/image_splits.csv
-  val_source_ids: []
 
 model:
   name: segformer_mit_b3
@@ -141,32 +140,54 @@ model:
   decoder_segmentation_channels: 256
   upsampling: 4
   refinement:
-    enabled: true
+    enabled: false
     shallow_channels: [16, 32]
     refine_half_channels: [128, 64]
     refine_full_channels: [32, 32]
 
 loss:
   name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: adaptive #fixed # adaptive # adaptive or fixed; both weight tables remain available
+  focal_gamma: 2.0
+  focal_alpha: null # Optional [background, loci, inoculum] class weights.
+  tversky_alpha: 0.3 # False-positive penalty for loci.
+  tversky_beta: 0.7 # False-negative penalty for loci.
+  tversky_smooth: 1.0e-6 # Additive numerator/denominator smoothing.
+  tversky_eps: 1.0e-7 # Denominator floor; distinct from smoothing.
+  fixed_weights:
+    cross_entropy: 0.0
+    focal: 0.25
+    dice_loci: 0.25
+    tversky_loci: 0.0 # Optional in fixed mode; still restricted to loci-bearing patches.
+    dice_inoculum: 0.25
+    loci_cldice: 0.25
   patch_type_weights:
     background_only:
       cross_entropy: 1.0
+      focal: 0.0
       dice_loci: 0.0
+      tversky_loci: 0.0
       dice_inoculum: 0.0
       loci_cldice: 0.0
     inoculum_only:
       cross_entropy: 0.5
+      focal: 0.0
       dice_loci: 0.0
+      tversky_loci: 0.0
       dice_inoculum: 0.5
       loci_cldice: 0.0
     loci_only:
-      cross_entropy: 0.25
-      dice_loci: 0.5
+      cross_entropy: 0.3333333333333333
+      focal: 0.0
+      dice_loci: 0.3333333333333333
+      tversky_loci: 0.0 # Additional literal weight; other components stay unchanged.
       dice_inoculum: 0.0
-      loci_cldice: 0.25
+      loci_cldice: 0.3333333333333333
     loci_and_inoculum:
       cross_entropy: 0.25
+      focal: 0.0
       dice_loci: 0.25
+      tversky_loci: 0.0
       dice_inoculum: 0.25
       loci_cldice: 0.25
   iterations: 140
@@ -186,7 +207,7 @@ optimizer:
 
 scheduler:
   name: reduce_on_plateau
-  mode: max
+  mode: min
   factor: 0.5
   patience: 6
   threshold: 0.001
@@ -194,17 +215,36 @@ scheduler:
   min_lr:
     encoder: 1.0e-7
     decoder: 1.0e-6
-  monitor: val_balanced
+  monitor: val_loss
 
 
+
+early_stopping:
+  enabled: true
+  monitor: balanced
+  mode: max
+  patience: 8
+  min_delta: 0.001
+  start_epoch: 8
 
 checkpointing:
   primary: balanced
-  save_last: true
+  save_last: false
   interval:
     enabled: false
     interval_epochs: 10
+  explicit_epochs:
+    enabled: false
+    epochs: [1, 2, 3, 5, 8, 12, 17, 25, 32, 40]
+  tracin_learning_rate:
+    group_name: decoder
+    timing: used_during_epoch
   selections:
+    val_loss:
+      enabled: false
+      filename: best_val_loss.pt
+      monitor: val_loss
+      mode: min
     balanced:
       enabled: true
       filename: best_balanced.pt
@@ -227,7 +267,7 @@ inference:
 
 test_evaluation:
   enabled: true
-  include_last_checkpoint: true
+  include_last_checkpoint: false
   threshold_sweep: false
 
 qualitative_evaluation:

@@ -14,6 +14,7 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from tqdm.auto import tqdm
 
+from src.utils.io import load_rgb_image
 from src.data.discovery import (
     discover_image_mask_pairs,
     discover_image_mask_sets,
@@ -25,6 +26,7 @@ from src.inference.core import predict_probabilities_on_image, probabilities_to_
 from src.metrics.segmentation import (
     cldice_score_from_masks,
     dice_score_from_masks,
+    f1_score_from_masks,
     iou_score_from_masks,
     join_region_metrics_from_masks,
     precision_score_from_masks,
@@ -86,10 +88,10 @@ def default_config_path(checkpoint_path: Path) -> Path | None:
     return path if path.is_file() else None
 
 
-def resolve_test_records(config: dict) -> list[OriginalImageRecord]:
+def resolve_test_records(config: dict, source_ids: set[str] | None = None) -> list[OriginalImageRecord]:
     split_cfg = config.get("split", {})
     split_mode = str(split_cfg.get("mode", "csv")).lower()
-    if split_mode not in {"csv", "csv_kfold"}:
+    if source_ids is None and split_mode not in {"csv", "csv_kfold"}:
         raise ValueError(
             "Test evaluation requires split.mode: csv or csv_kfold."
         )
@@ -128,6 +130,12 @@ def resolve_test_records(config: dict) -> list[OriginalImageRecord]:
     if not pairs:
         raise RuntimeError("No matched image/mask pairs were found for test evaluation.")
     records = build_original_image_records(pairs)
+    if source_ids is not None:
+        selected = [record for record in records if record.source_id in source_ids]
+        missing = source_ids - {record.source_id for record in selected}
+        if missing:
+            raise ValueError(f"Explicit evaluation records are no longer usable: {sorted(missing)}")
+        return selected
     split = make_csv_train_val_test_split(
         [record.source_id for record in records], split_cfg.get("csv_path", "data/image_splits.csv")
     )
@@ -285,6 +293,7 @@ def _metrics(
         "iou": iou_score_from_masks(prediction, target),
         "precision": precision_score_from_masks(prediction, target),
         "recall": recall_score_from_masks(prediction, target),
+        "f1": f1_score_from_masks(prediction, target),
         "cldice": cldice_score_from_masks(prediction, target),
         "predicted_foreground_fraction": float(prediction.mean().item()),
     }
@@ -308,7 +317,8 @@ def _save_threshold_plot(rows: list[dict], metric_name: str, output_path: Path) 
         image_rows = [row for row in rows if row["source_id"] == source_id]
         axis.plot([row["threshold"] for row in image_rows], [row[metric_name] for row in image_rows], label=source_id)
     metric_labels = {
-        "dice": "Dice/F1",
+        "dice": "Dice",
+        "f1": "F1",
         "iou": "IoU",
         "precision": "Precision",
         "recall": "Recall",
@@ -330,10 +340,13 @@ def run_test_evaluation(
     device: torch.device,
     model: torch.nn.Module | None = None,
     predictor: Predictor = predict_probabilities_on_image,
+    records: list[OriginalImageRecord] | None = None,
 ) -> dict:
     checkpoint_path = Path(checkpoint_path)
     output_dir = ensure_dir(output_dir)
-    records = resolve_test_records(config)
+    records = resolve_test_records(
+        config, None if records is None else {record.source_id for record in records}
+    )
     if not records:
         raise RuntimeError("The configured CSV split contains no test images.")
     if model is None:
@@ -352,8 +365,7 @@ def run_test_evaluation(
     metric_device = device if device.type == "cuda" else torch.device("cpu")
     for record in tqdm(records, desc="Test evaluation"):
         probabilities = predictor(model, record.image_path, evaluation_config, device)
-        with Image.open(record.image_path) as image:
-            image_array = np.array(image.convert("RGB"))
+        image_array = load_rgb_image(record.image_path)
         if multiclass:
             if not record.mask_paths:
                 raise ValueError("Multiclass test records require named masks.")
@@ -443,14 +455,15 @@ def run_test_evaluation(
 
     if multiclass:
         metric_names = (
-            "dice_loci", "iou_loci", "precision_loci", "recall_loci",
-            "dice_inoculum", "iou_inoculum", "precision_inoculum", "recall_inoculum",
+            "dice_loci", "iou_loci", "precision_loci", "recall_loci", "f1_loci",
+            "dice_inoculum", "iou_inoculum", "precision_inoculum", "recall_inoculum", "f1_inoculum",
             "dice_macro_foreground", "iou_macro_foreground", "cldice_loci",
+            "precision_macro_foreground", "recall_macro_foreground", "f1_macro_foreground",
             "overlap_pixels", "overlap_fraction",
             "join_pixels", "dice_join", "iou_join",
         )
     else:
-        metric_names = ("dice", "iou", "precision", "recall", "cldice", "predicted_foreground_fraction")
+        metric_names = ("dice", "iou", "precision", "recall", "f1", "cldice", "predicted_foreground_fraction")
     metric_rows.append({
         "source_id": "mean", "image_path": "", "mask_path": "",
         "threshold": "argmax" if multiclass else inference_threshold,
@@ -469,11 +482,14 @@ def run_test_evaluation(
         for metric_name in metric_names:
             _save_threshold_plot(threshold_rows, metric_name, output_dir / f"{metric_name}_by_threshold.png")
     else:
-        figure, axis = plt.subplots(figsize=(9, 5))
-        plotted = ["dice_loci", "dice_inoculum", "dice_macro_foreground", "cldice_loci"]
+        figure, axis = plt.subplots(figsize=(12, 6))
+        plotted = [
+            "dice_loci", "dice_inoculum", "dice_macro_foreground", "cldice_loci",
+            "precision_macro_foreground", "recall_macro_foreground", "f1_macro_foreground",
+        ]
         axis.bar(plotted, [metric_rows[-1][name] for name in plotted])
         axis.set_ylim(0.0, 1.0)
-        axis.tick_params(axis="x", rotation=20)
+        axis.tick_params(axis="x", rotation=30)
         figure.tight_layout()
         figure.savefig(output_dir / "multiclass_metrics.png", dpi=160)
         plt.close(figure)

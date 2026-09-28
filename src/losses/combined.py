@@ -316,6 +316,8 @@ class MulticlassAdaptivePatchLoss(nn.Module):
         "dice_loci",
         "dice_inoculum",
         "loci_cldice",
+        "focal",
+        "tversky_loci",
     )
 
     def __init__(
@@ -324,17 +326,61 @@ class MulticlassAdaptivePatchLoss(nn.Module):
         iterations: int = 30,
         smooth: float = 1e-6,
         cldice_smooth: float = 1.0,
+        weighting: str = "adaptive",
+        fixed_weights: Mapping[str, float] | None = None,
+        focal_gamma: float = 2.0,
+        focal_alpha: list[float] | None = None,
+        tversky_alpha: float = 0.3,
+        tversky_beta: float = 0.7,
+        tversky_smooth: float = 1e-6,
+        tversky_eps: float = 1e-7,
     ) -> None:
         super().__init__()
+        from segmentation_models_pytorch.losses import TverskyLoss as SMPTverskyLoss
+
+        for name, value in (("alpha", tversky_alpha), ("beta", tversky_beta),
+                            ("smooth", tversky_smooth), ("eps", tversky_eps)):
+            if not math.isfinite(value) or value < 0 or (name == "eps" and value == 0):
+                raise ValueError(f"loss.tversky_{name} must be finite and "
+                                 + ("positive." if name == "eps" else "non-negative."))
+        if tversky_alpha + tversky_beta <= 0:
+            raise ValueError("loss.tversky_alpha and loss.tversky_beta cannot both be zero.")
+        self.loci_tversky = SMPTverskyLoss(
+            mode="multiclass", classes=[1], alpha=tversky_alpha, beta=tversky_beta,
+            smooth=tversky_smooth, eps=tversky_eps, gamma=1.0,
+        )
+        self.focal_gamma = float(focal_gamma)
+        if not math.isfinite(self.focal_gamma) or self.focal_gamma < 0:
+            raise ValueError("loss.focal_gamma must be finite and non-negative.")
+        if focal_alpha is not None:
+            if not isinstance(focal_alpha, (list, tuple)) or len(focal_alpha) != 3:
+                raise ValueError("loss.focal_alpha must be null or three class weights.")
+            if any(not math.isfinite(float(v)) or float(v) < 0 for v in focal_alpha):
+                raise ValueError("loss.focal_alpha weights must be finite and non-negative.")
+        self.register_buffer(
+            "focal_alpha",
+            None if focal_alpha is None else torch.tensor(focal_alpha, dtype=torch.float32),
+        )
         self.iterations = iterations
         self.smooth = smooth
         self.cldice_smooth = cldice_smooth
         self.patch_type_weights = self._validate_weights(patch_type_weights)
+        if weighting not in {"adaptive", "fixed"}:
+            raise ValueError("loss.weighting must be 'adaptive' or 'fixed'.")
+        self.weighting = weighting
+        fixed = fixed_weights if fixed_weights is not None else dict.fromkeys(self._TERMS[:4], 0.25)
+        try:
+            self.fixed_weights = self._validate_weights(
+                {name: fixed for name in self._PATCH_TYPES}, require_unit_sum=True
+            )[0]
+        except (ValueError, TypeError) as error:
+            raise ValueError(f"Invalid loss.fixed_weights: {error}") from error
 
     @classmethod
     def _validate_weights(
         cls,
         configured: Mapping[str, Mapping[str, float]] | None,
+        require_unit_sum: bool = False,
     ) -> tuple[tuple[float, ...], ...]:
         if not isinstance(configured, Mapping):
             raise ValueError("loss.patch_type_weights must be a mapping.")
@@ -348,19 +394,27 @@ class MulticlassAdaptivePatchLoss(nn.Module):
         rows: list[tuple[float, ...]] = []
         for patch_type in cls._PATCH_TYPES:
             values = configured[patch_type]
-            if not isinstance(values, Mapping) or set(values) != set(cls._TERMS):
+            if (not isinstance(values, Mapping) or not set(cls._TERMS[:4]) <= set(values)
+                    or not set(values) <= set(cls._TERMS)):
                 raise ValueError(
                     f"loss.patch_type_weights.{patch_type} must contain exactly: "
-                    + ", ".join(cls._TERMS)
-                    + "."
+                    + ", ".join(cls._TERMS[:4])
+                    + ", with optional focal and tversky_loci."
                 )
-            row = tuple(float(values[term]) for term in cls._TERMS)
+            row = tuple(float(values.get(term, 0.0)) for term in cls._TERMS)
             if any(not math.isfinite(value) or value < 0.0 for value in row):
                 raise ValueError(
                     f"loss.patch_type_weights.{patch_type} values must be finite "
                     "and non-negative."
                 )
-            if not math.isclose(sum(row), 1.0, rel_tol=0.0, abs_tol=1.0e-6):
+            if sum(row) <= 0.0:
+                raise ValueError(
+                    f"loss.patch_type_weights.{patch_type} must have a positive total weight."
+                )
+            # Adaptive rows are literal coefficients, including on/off tables.
+            if require_unit_sum and not math.isclose(
+                sum(row), 1.0, rel_tol=0.0, abs_tol=1.0e-6
+            ):
                 raise ValueError(
                     f"loss.patch_type_weights.{patch_type} values must sum to 1.0."
                 )
@@ -378,6 +432,24 @@ class MulticlassAdaptivePatchLoss(nn.Module):
             (2.0 * intersection + self.smooth) / (denominator + self.smooth)
         )
 
+    def _focal_losses(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Categorical softmax focal loss, averaged over pixels per sample."""
+        log_pt = F.log_softmax(logits, dim=1).gather(1, targets.unsqueeze(1)).squeeze(1)
+        # expm1 preserves accuracy near one; clamp keeps fractional-gamma
+        # gradients finite for probabilities rounded to exactly one.
+        modulation = (-log_pt.expm1()).clamp_min(torch.finfo(log_pt.dtype).tiny).pow(self.focal_gamma)
+        losses = -modulation * log_pt
+        if self.focal_alpha is not None:
+            losses = losses * self.focal_alpha.to(logits.device)[targets]
+        return losses.flatten(1).mean(1)
+
+    def _tversky_losses(self, probabilities: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """SMP score with spatial-only reduction, preserving independent patch losses."""
+        return 1.0 - self.loci_tversky.compute_score(
+            _flatten_batch(probabilities), _flatten_batch(targets),
+            smooth=self.loci_tversky.smooth, eps=self.loci_tversky.eps, dims=(1,),
+        )
+
     def components(
         self,
         logits: torch.Tensor,
@@ -388,70 +460,70 @@ class MulticlassAdaptivePatchLoss(nn.Module):
         logits = logits.float()
         targets = targets.long()
         batch_size = targets.shape[0]
-        ce = F.cross_entropy(logits, targets, reduction="none").reshape(
-            batch_size, -1
-        ).mean(dim=1)
-        probabilities = torch.softmax(logits, dim=1)
-        y_loci = (targets == 1).float().unsqueeze(1)
-        y_inoculum = (targets == 2).float().unsqueeze(1)
-        loci_present = y_loci.reshape(batch_size, -1).any(dim=1)
-        inoculum_present = y_inoculum.reshape(batch_size, -1).any(dim=1)
-        dice_loci = torch.zeros_like(ce)
-        if bool(loci_present.any().item()):
-            dice_loci = dice_loci.scatter(
-                0,
-                loci_present.nonzero(as_tuple=False).flatten(),
-                self._dice_losses(
-                    probabilities[loci_present, 1:2], y_loci[loci_present]
-                ),
-            )
-        dice_inoculum = torch.zeros_like(ce)
-        if bool(inoculum_present.any().item()):
-            dice_inoculum = dice_inoculum.scatter(
-                0,
-                inoculum_present.nonzero(as_tuple=False).flatten(),
-                self._dice_losses(
-                    probabilities[inoculum_present, 2:3],
-                    y_inoculum[inoculum_present],
-                ),
-            )
-
-        selected = loci_present
-        if soft_cldice_sample_mask is not None:
-            selected = selected & soft_cldice_sample_mask.to(
-                device=targets.device, dtype=torch.bool
-            )
-        loci_cldice = torch.zeros_like(ce)
-        if bool(selected.any().item()):
-            iterations = (
-                self.iterations
-                if soft_cldice_iterations is None
-                else soft_cldice_iterations
-            )
-            if isinstance(iterations, torch.Tensor):
-                iterations = iterations[selected]
-            selected_losses = 1.0 - soft_cldice_scores_from_probabilities(
-                probabilities[selected, 1:2],
-                y_loci[selected],
-                iterations=iterations,
-                smooth=self.cldice_smooth,
-            )
-            loci_cldice = loci_cldice.scatter(
-                0, selected.nonzero(as_tuple=False).flatten(), selected_losses
-            )
-
+        loci_present = (targets == 1).flatten(1).any(1)
+        inoculum_present = (targets == 2).flatten(1).any(1)
         patch_type_indices = inoculum_present.long() + (2 * loci_present.long())
         weights = logits.new_tensor(self.patch_type_weights)[patch_type_indices]
-        weighted_ce = weights[:, 0] * ce
-        weighted_dice_loci = weights[:, 1] * dice_loci
-        weighted_dice_inoculum = weights[:, 2] * dice_inoculum
-        weighted_loci_cldice = weights[:, 3] * loci_cldice
-        parts = {
-            "weighted_cross_entropy": weighted_ce.mean(),
-            "weighted_loci_dice": weighted_dice_loci.mean(),
-            "weighted_inoculum_dice": weighted_dice_inoculum.mean(),
-            "weighted_loci_cldice": weighted_loci_cldice.mean(),
-        }
+        if self.weighting == "fixed":
+            weights = logits.new_tensor(self.fixed_weights).expand(batch_size, -1)
+
+        # A differentiable zero without evaluating any disabled loss or logits.
+        zero = logits.flatten(1)[:, :0].sum(1)
+        values = [zero for _ in self._TERMS]
+        for index in (0, 4):
+            selected = weights[:, index] != 0
+            if bool(selected.any().item()):
+                if index == 0:
+                    losses = F.cross_entropy(
+                        logits[selected], targets[selected], reduction="none"
+                    ).flatten(1).mean(1)
+                else:
+                    losses = self._focal_losses(logits[selected], targets[selected])
+                values[index] = zero.scatter(0, selected.nonzero().flatten(), losses)
+
+        overlap_terms = (1, 2, 3, 5)
+        selected_terms = weights[:, overlap_terms] != 0
+        selected_terms[:, 3] &= loci_present
+        if self.weighting == "adaptive":
+            selected_terms = selected_terms & torch.stack(
+                (loci_present, inoculum_present, loci_present, loci_present), dim=1
+            )
+            if soft_cldice_sample_mask is not None:
+                selected_terms[:, 2] &= soft_cldice_sample_mask.to(
+                    device=targets.device, dtype=torch.bool
+                )
+        overlap_samples = selected_terms.any(1)
+        if bool(overlap_samples.any().item()):
+            probabilities = torch.softmax(logits[overlap_samples], dim=1)
+            overlap_targets = targets[overlap_samples]
+            for column, index in enumerate(overlap_terms):
+                selected = selected_terms[:, column]
+                if not bool(selected.any().item()):
+                    continue
+                local_selected = selected[overlap_samples]
+                class_id = 2 if index == 2 else 1
+                prediction = probabilities[local_selected, class_id:class_id + 1]
+                target = (overlap_targets[local_selected] == class_id).float().unsqueeze(1)
+                if index == 3:
+                    iterations = self.iterations if soft_cldice_iterations is None else soft_cldice_iterations
+                    if isinstance(iterations, torch.Tensor):
+                        iterations = iterations[selected]
+                    losses = 1.0 - soft_cldice_scores_from_probabilities(
+                        prediction, target, iterations=iterations, smooth=self.cldice_smooth,
+                    )
+                elif index == 5:
+                    losses = self._tversky_losses(prediction, target)
+                else:
+                    losses = self._dice_losses(prediction, target)
+                values[index] = zero.scatter(0, selected.nonzero().flatten(), losses)
+
+        parts = {"cross_entropy": values[0].mean(), "focal": values[4].mean(),
+                 "loci_tversky": values[5].mean()}
+        for index, name in enumerate((
+            "weighted_cross_entropy", "weighted_loci_dice", "weighted_inoculum_dice",
+            "weighted_loci_cldice", "weighted_focal", "weighted_loci_tversky",
+        )):
+            parts[name] = (weights[:, index] * values[index]).mean()
         for index, patch_type in enumerate(self._PATCH_TYPES):
             parts[f"patch_fraction_{patch_type}"] = (
                 patch_type_indices == index
@@ -470,9 +542,11 @@ class MulticlassAdaptivePatchLoss(nn.Module):
         )
         total = sum(parts[name] for name in (
             "weighted_cross_entropy",
+            "weighted_focal",
             "weighted_loci_dice",
             "weighted_inoculum_dice",
             "weighted_loci_cldice",
+            "weighted_loci_tversky",
         ))
         return total, parts
 

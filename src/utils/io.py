@@ -54,3 +54,25 @@ def save_mask_image(path: str | Path, mask: np.ndarray) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(mask.astype(np.uint8)).save(path)
+
+
+def _repair_raw_16bit_tiff_tiles(image: Image.Image) -> None:
+    if image.format != "TIFF" or image.mode != "I;16":
+        return
+
+    repaired_tiles = []
+    for tile in image.tile:
+        if tile[0] == "raw":
+            tile = tile._replace(args=("I;16", 0, 1))
+        repaired_tiles.append(tile)
+    image.tile = repaired_tiles
+
+
+def load_rgb_image(image_path: Path) -> np.ndarray:
+    with Image.open(image_path) as image:
+        _repair_raw_16bit_tiff_tiles(image)
+        if image.format == "TIFF" and image.mode == "I;16":
+            grayscale = np.asarray(image).astype(np.uint16, copy=False)
+            grayscale_8bit = (grayscale >> 8).astype(np.uint8)
+            return np.repeat(grayscale_8bit[..., np.newaxis], 3, axis=2)
+        return np.array(image.convert("RGB"))

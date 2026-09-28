@@ -223,40 +223,53 @@ def iou_scores(logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0
     return iou_scores_from_masks(predictions, targets, smooth=smooth)
 
 
-def precision_score_from_masks(
+def _precision_recall_f1_scores_from_masks(
     predictions: torch.Tensor,
     targets: torch.Tensor,
     smooth: float = 1e-6,
-) -> float:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-sample hard-mask scores; two empty masks score one."""
     predictions = _flatten_batch(predictions)
     targets = _flatten_batch(targets)
     true_positives = (predictions * targets).sum(dim=1)
     predicted_positives = predictions.sum(dim=1)
     target_positives = targets.sum(dim=1)
-    score = torch.where(
+    precision = torch.where(
         predicted_positives > 0,
         true_positives / predicted_positives.clamp_min(smooth),
         (target_positives == 0).float(),
     )
-    return float(score.mean().item())
-
-
-def recall_score_from_masks(
-    predictions: torch.Tensor,
-    targets: torch.Tensor,
-    smooth: float = 1e-6,
-) -> float:
-    predictions = _flatten_batch(predictions)
-    targets = _flatten_batch(targets)
-    true_positives = (predictions * targets).sum(dim=1)
-    target_positives = targets.sum(dim=1)
-    predicted_positives = predictions.sum(dim=1)
-    score = torch.where(
+    recall = torch.where(
         target_positives > 0,
         true_positives / target_positives.clamp_min(smooth),
         (predicted_positives == 0).float(),
     )
-    return float(score.mean().item())
+    denominator = predicted_positives + target_positives
+    f1 = torch.where(
+        denominator > 0,
+        2 * true_positives / denominator.clamp_min(smooth),
+        torch.ones_like(denominator),
+    )
+    return precision, recall, f1
+
+
+def precision_score_from_masks(
+    predictions: torch.Tensor, targets: torch.Tensor, smooth: float = 1e-6,
+) -> float:
+    return float(_precision_recall_f1_scores_from_masks(predictions, targets, smooth)[0].mean().item())
+
+
+def recall_score_from_masks(
+    predictions: torch.Tensor, targets: torch.Tensor, smooth: float = 1e-6,
+) -> float:
+    return float(_precision_recall_f1_scores_from_masks(predictions, targets, smooth)[1].mean().item())
+
+
+def f1_score_from_masks(
+    predictions: torch.Tensor, targets: torch.Tensor, smooth: float = 1e-6,
+) -> float:
+    """Mean per-sample F1 = 2 TP / (2 TP + FP + FN), without additive smoothing."""
+    return float(_precision_recall_f1_scores_from_masks(predictions, targets, smooth)[2].mean().item())
 
 
 def cldice_score_from_masks(
@@ -305,6 +318,9 @@ def multiclass_metrics_from_masks(
     dice_values: list[torch.Tensor] = []
     iou_values: list[torch.Tensor] = []
     valid_values: list[torch.Tensor] = []
+    classification_values: dict[str, list[torch.Tensor]] = {
+        name: [] for name in ("precision", "recall", "f1")
+    }
     for name, class_id in classes.items():
         pred = (predictions == class_id).float()
         target = (targets == class_id).float()
@@ -313,8 +329,10 @@ def multiclass_metrics_from_masks(
         valid = (_flatten_batch(pred).sum(dim=1) + _flatten_batch(target).sum(dim=1)) > 0
         metrics[f"dice_{name}"] = float(dice.mean().item())
         metrics[f"iou_{name}"] = float(iou.mean().item())
-        metrics[f"precision_{name}"] = precision_score_from_masks(pred, target, smooth=smooth)
-        metrics[f"recall_{name}"] = recall_score_from_masks(pred, target, smooth=smooth)
+        scores = _precision_recall_f1_scores_from_masks(pred, target, smooth)
+        for metric_name, score in zip(classification_values, scores):
+            metrics[f"{metric_name}_{name}"] = float(score.mean().item())
+            classification_values[metric_name].append(score)
         dice_values.append(dice)
         iou_values.append(iou)
         valid_values.append(valid)
@@ -331,6 +349,8 @@ def multiclass_metrics_from_masks(
 
     metrics["dice_macro_foreground"] = macro_present(dice_values, valid_values)
     metrics["iou_macro_foreground"] = macro_present(iou_values, valid_values)
+    for name, scores in classification_values.items():
+        metrics[f"{name}_macro_foreground"] = macro_present(scores, valid_values)
     if include_cldice:
         loci_id = classes.get("loci", 1)
         metrics["cldice_loci"] = cldice_score_from_masks(

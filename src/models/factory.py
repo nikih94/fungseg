@@ -138,6 +138,7 @@ def build_model(config: dict[str, Any]):
         "unetplusplus_resnet18",
         "unetplusplus_resnet34",
         "unetplusplus_resnet50",
+        "unetplusplus_resnet101",
     }:
         import segmentation_models_pytorch as smp
 
@@ -166,11 +167,12 @@ def build_model(config: dict[str, Any]):
             _replace_decoder_layer_norms(model.decoder)
         return model
 
-    if model_name in {"segformer", "segformer_mit_b3", "segformer_mit_b5"}:
+    if model_name in {"segformer", "segformer_mit_b3", "segformer_mit_b4", "segformer_mit_b5"}:
         import segmentation_models_pytorch as smp
 
         encoder_aliases = {
             "segformer_mit_b3": "mit_b3",
+            "segformer_mit_b4": "mit_b4",
             "segformer_mit_b5": "mit_b5",
         }
         encoder_name = encoder_aliases.get(model_name, encoder_name)
@@ -186,26 +188,34 @@ def build_model(config: dict[str, Any]):
             upsampling=int(config.get("upsampling", 4)),
         )
 
-    if model_name == "deeplabv3plus_resnet50":
+    if model_name in {"deeplabv3plus_resnet18", "deeplabv3plus_resnet34", "deeplabv3plus_resnet50", "deeplabv3plus_resnet101"}:
         import segmentation_models_pytorch as smp
 
         return smp.DeepLabV3Plus(
-            encoder_name="resnet50",
+            encoder_name=model_name.removeprefix("deeplabv3plus_"),
             encoder_weights=config.get("encoder_weights", "imagenet"),
             in_channels=config.get("in_channels", 3),
             classes=config.get("num_classes", 1),
             activation=None,
         )
 
-    if model_name == "hrnetv2_w32":
-        from src.models.hrnet import MMSegHRNetV2W32
+    if model_name in {"hrnetv2_w18", "hrnetv2_w32", "hrnetv2_w40", "hrnetv2_w48"}:
+        from src.models.hrnet import (
+            MMSegHRNetV2W18, MMSegHRNetV2W32, MMSegHRNetV2W40, MMSegHRNetV2W48,
+        )
 
-        configured_encoder = config.get("encoder_name", "hrnetv2_w32")
-        if configured_encoder != "hrnetv2_w32":
+        configured_encoder = config.get("encoder_name", model_name)
+        if configured_encoder != model_name:
             raise ValueError(
-                "hrnetv2_w32 requires encoder_name='hrnetv2_w32'."
+                f"{model_name} requires encoder_name='{model_name}'."
             )
-        return MMSegHRNetV2W32(
+        model_class = {
+            "hrnetv2_w18": MMSegHRNetV2W18,
+            "hrnetv2_w32": MMSegHRNetV2W32,
+            "hrnetv2_w40": MMSegHRNetV2W40,
+            "hrnetv2_w48": MMSegHRNetV2W48,
+        }[model_name]
+        return model_class(
             in_channels=int(config.get("in_channels", 3)),
             num_classes=int(config.get("num_classes", 3)),
             encoder_weights=config.get("encoder_weights", "imagenet"),

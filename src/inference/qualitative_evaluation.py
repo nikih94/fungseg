@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont
 from tqdm.auto import tqdm
 
+from src.utils.io import load_rgb_image
 from src.data.dataset import compose_multiclass_mask, get_val_transforms
 from src.data.discovery import (
     discover_image_mask_pairs,
@@ -672,8 +673,7 @@ def run_qualitative_evaluation(
     image_payloads: list[dict[str, Any]] = []
 
     for image_path, mask_path in tqdm(pairs, desc="Qualitative images"):
-        with Image.open(image_path) as image:
-            image_array = np.array(image.convert("RGB"))
+        image_array = load_rgb_image(image_path)
         overlap = {"overlap_pixels": 0, "overlap_fraction": 0.0}
         if multiclass:
             with Image.open(mask_path["loci"]) as mask:
@@ -752,8 +752,7 @@ def run_qualitative_evaluation(
         load_checkpoint(entry.path, model, map_location=device)
         model.eval()
         for payload in image_payloads:
-            with Image.open(payload["image_path"]) as image:
-                image_array = np.array(image.convert("RGB"))
+            image_array = load_rgb_image(payload["image_path"])
             probabilities = predict_crop_probabilities(
                 model=model,
                 image_array=image_array,

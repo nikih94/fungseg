@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from src.utils.leave_one_out import DEFAULT_LEAVE_ONE_OUT
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -59,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
             "background_only": {
                 "enabled": False,
-                "percentage_of_foreground": 5.0,
+                "percentage_of_background": 5.0,
             },
             "scaled_context": {
                 "enabled": False,
@@ -99,6 +102,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 },
             },
         },
+    },
+    "early_stopping": {
+        "enabled": False,
+        "monitor": "balanced",
+        "mode": "max",
+        "patience": 8,
+        "min_delta": 0.001,
+        "start_epoch": 8,
     },
     "augmentations": {
         "normalize": {
@@ -144,7 +155,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "split": {
         "mode": "csv",
         "csv_path": "data/image_splits.csv",
-        "val_source_ids": [],
     },
     "model": {
         "name": "unetplusplus_resnet18",
@@ -167,6 +177,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "loss": {
         "name": "bce_dice_cldice",
+        "weighting": "adaptive",
+        "focal_gamma": 2.0,
+        "focal_alpha": None,
+        "tversky_alpha": 0.3,
+        "tversky_beta": 0.7,
+        "tversky_smooth": 1e-6,
+        "tversky_eps": 1e-7,
+        "fixed_weights": {
+            "cross_entropy": 0.25,
+            "dice_loci": 0.25,
+            "dice_inoculum": 0.25,
+            "loci_cldice": 0.25,
+        },
         "bce_weight": 0.3,
         "dice_weight": 0.6,
         "soft_cldice_weight": 0.1,
@@ -181,6 +204,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cldice_smooth": 1.0,
     },
     "optimizer": {"name": "adamw", "lr": 1e-4, "weight_decay": 1e-4},
+    "leave_one_out": deepcopy(DEFAULT_LEAVE_ONE_OUT),
     "scheduler": {
         "name": "reduce_on_plateau",
         "mode": "max",
@@ -195,6 +219,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "primary": "current",
         "save_last": True,
         "interval": {"enabled": True, "interval_epochs": 10},
+        "explicit_epochs": {"enabled": False, "epochs": []},
+        "tracin_learning_rate": {
+            "group_name": "default",
+            "timing": "used_during_epoch",
+        },
         "selections": {
             "current": {
                 "enabled": True,
@@ -440,6 +469,32 @@ def _normalize_validation_config(
 
 
 
+def normalize_early_stopping_config(settings: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate stopping settings; retain the user-facing composite monitor name."""
+    if settings is not None and not isinstance(settings, dict):
+        raise ValueError("early_stopping must be a mapping.")
+    result = {**DEFAULT_CONFIG["early_stopping"], **(settings or {})}
+    if not isinstance(result["enabled"], bool):
+        raise ValueError("early_stopping.enabled must be a boolean.")
+    if result["mode"] not in {"min", "max"}:
+        raise ValueError("early_stopping.mode must be min or max.")
+    for key in ("patience", "start_epoch"):
+        value = result[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"early_stopping.{key} must be a positive integer.")
+    try:
+        delta = float(result["min_delta"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("early_stopping.min_delta must be finite and non-negative.") from exc
+    if not math.isfinite(delta) or delta < 0:
+        raise ValueError("early_stopping.min_delta must be finite and non-negative.")
+    result["min_delta"] = delta
+    if not isinstance(result["monitor"], str) or not result["monitor"].strip():
+        raise ValueError("early_stopping.monitor must be a non-empty metric name.")
+    result["monitor"] = result["monitor"].strip()
+    return result
+
+
 def _normalize_checkpointing_config(
     config: dict[str, Any], loaded: dict[str, Any]
 ) -> None:
@@ -494,6 +549,15 @@ def _normalize_checkpointing_config(
                 "enabled": bool(legacy_interval.get("enabled", True)),
                 "interval_epochs": int(legacy_interval.get("interval_epochs", 10)),
             },
+            "explicit_epochs": {"enabled": False, "epochs": []},
+            "tracin_learning_rate": {
+                "group_name": (
+                    "decoder"
+                    if "decoder_lr" in config["optimizer"]
+                    else "default"
+                ),
+                "timing": "used_during_epoch",
+            },
             "selections": selections,
         }
     else:
@@ -502,6 +566,20 @@ def _normalize_checkpointing_config(
         checkpointing.setdefault("save_last", True)
         checkpointing.setdefault(
             "interval", {"enabled": True, "interval_epochs": 10}
+        )
+        checkpointing.setdefault(
+            "explicit_epochs", {"enabled": False, "epochs": []}
+        )
+        checkpointing.setdefault(
+            "tracin_learning_rate",
+            {
+                "group_name": (
+                    "decoder"
+                    if "decoder_lr" in config["optimizer"]
+                    else "default"
+                ),
+                "timing": "used_during_epoch",
+            },
         )
 
     interval = checkpointing.get("interval", {})
@@ -513,6 +591,56 @@ def _normalize_checkpointing_config(
     checkpointing["interval"] = {
         "enabled": bool(interval.get("enabled", True)),
         "interval_epochs": interval_epochs,
+    }
+
+    explicit_epochs = checkpointing.get("explicit_epochs", {})
+    if not isinstance(explicit_epochs, dict):
+        raise ValueError("checkpointing.explicit_epochs must be a mapping.")
+    epochs = explicit_epochs.get("epochs", [])
+    if not isinstance(epochs, list):
+        raise ValueError("checkpointing.explicit_epochs.epochs must be a list.")
+    if any(isinstance(epoch, bool) or not isinstance(epoch, int) or epoch <= 0 for epoch in epochs):
+        raise ValueError(
+            "checkpointing.explicit_epochs.epochs must contain positive integers."
+        )
+    if len(set(epochs)) != len(epochs):
+        raise ValueError(
+            "checkpointing.explicit_epochs.epochs must not contain duplicates."
+        )
+    checkpointing["explicit_epochs"] = {
+        "enabled": bool(explicit_epochs.get("enabled", False)),
+        "epochs": sorted(epochs),
+    }
+
+    tracin_learning_rate = checkpointing.get("tracin_learning_rate", {})
+    if not isinstance(tracin_learning_rate, dict):
+        raise ValueError("checkpointing.tracin_learning_rate must be a mapping.")
+    group_name = str(tracin_learning_rate.get("group_name", "")).strip()
+    if not group_name:
+        raise ValueError(
+            "checkpointing.tracin_learning_rate.group_name is required."
+        )
+    available_groups = (
+        {"encoder", "decoder"}
+        if "encoder_lr" in config["optimizer"]
+        else {"default"}
+    )
+    if group_name not in available_groups:
+        raise ValueError(
+            "checkpointing.tracin_learning_rate.group_name must name an "
+            f"optimizer learning-rate group: {', '.join(sorted(available_groups))}."
+        )
+    timing = str(
+        tracin_learning_rate.get("timing", "used_during_epoch")
+    ).strip()
+    if timing not in {"used_during_epoch", "after_scheduler_step"}:
+        raise ValueError(
+            "checkpointing.tracin_learning_rate.timing must be "
+            "'used_during_epoch' or 'after_scheduler_step'."
+        )
+    checkpointing["tracin_learning_rate"] = {
+        "group_name": group_name,
+        "timing": timing,
     }
 
     selections = checkpointing.get("selections", {})
@@ -694,22 +822,49 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     )
     if not isinstance(background_only_cfg, dict):
         raise ValueError("patching.train.background_only must be a mapping.")
+    if "percentage_of_foreground" in background_only_cfg:
+        raise ValueError(
+            "percentage_of_foreground has been replaced by percentage_of_background; "
+            "the percentage now applies to background-only candidates."
+        )
     background_percentage = float(
-        background_only_cfg.get("percentage_of_foreground", 0.0)
+        background_only_cfg.get("percentage_of_background", 0.0)
     )
     if not 0.0 <= background_percentage <= 100.0:
         raise ValueError(
-            "patching.train.background_only.percentage_of_foreground must be "
+            "patching.train.background_only.percentage_of_background must be "
             "between 0 and 100."
         )
     background_only_cfg["enabled"] = bool(
         background_only_cfg.get("enabled", False)
     )
-    background_only_cfg["percentage_of_foreground"] = background_percentage
+    background_only_cfg["percentage_of_background"] = background_percentage
     _normalize_validation_config(config, loaded)
     _normalize_checkpointing_config(config, loaded)
+    config["early_stopping"] = normalize_early_stopping_config(config.get("early_stopping"))
+    stopping = config["early_stopping"]
+    if stopping["enabled"]:
+        monitor = stopping["monitor"]
+        monitor = monitor if monitor.startswith("val_") else f"val_{monitor}"
+        full_image = config["validation"]["full_image"]
+        available = {
+            "val_loss", "val_dice_per_image", "val_iou_per_image",
+            "val_cldice_per_image", "val_cldice_loci_per_image",
+            "val_dice_loci_per_image", "val_dice_inoculum_per_image",
+            "val_dice_macro_foreground_per_image", "val_iou_macro_foreground_per_image",
+            *{f"val_{name}" for name in full_image["composite_metrics"]},
+        }
+        if monitor not in available:
+            raise ValueError(f"Unknown early_stopping.monitor: {stopping['monitor']!r}.")
+        if not full_image["enabled"] or full_image["interval_epochs"] != 1:
+            raise ValueError("Early stopping requires full-image validation every validation epoch.")
     _normalize_test_evaluation_config(config)
     _normalize_join_masks_config(config)
+    if config["split"]["mode"] == "train_val":
+        raise ValueError("split.mode train_val has been removed; use csv, csv_kfold, or kfold.")
+    if config["split"]["mode"] == "leave_one_group_out":
+        from src.utils.leave_one_out import validate_config
+        validate_config(config)
     return config
 
 
@@ -777,7 +932,7 @@ def config_for_persistence(
     known_model_keys = unet_keys | segformer_keys | refinement_keys
     if model_name.startswith("unetplusplus"):
         _retain_known_relevant_keys(model, known_model_keys, unet_keys)
-    elif model_name in {"segformer", "segformer_mit_b3", "segformer_mit_b5"}:
+    elif model_name in {"segformer", "segformer_mit_b3", "segformer_mit_b4", "segformer_mit_b5"}:
         _retain_known_relevant_keys(model, known_model_keys, segformer_keys)
         refinement = model.get("refinement")
         if not isinstance(refinement, dict) or not bool(
@@ -789,9 +944,9 @@ def config_for_persistence(
         "segformer_mit_b2_refinement",
     }:
         _retain_known_relevant_keys(model, known_model_keys, refinement_keys)
-    elif model_name == "deeplabv3plus_resnet50":
+    elif model_name in {"deeplabv3plus_resnet18", "deeplabv3plus_resnet34", "deeplabv3plus_resnet50", "deeplabv3plus_resnet101"}:
         _retain_known_relevant_keys(model, known_model_keys, set())
-    elif model_name == "hrnetv2_w32":
+    elif model_name in {"hrnetv2_w18", "hrnetv2_w32", "hrnetv2_w40", "hrnetv2_w48"}:
         _retain_known_relevant_keys(model, known_model_keys, set())
     elif model_name in {"deeplabv3_resnet50", "fcn_resnet50"}:
         _retain_known_relevant_keys(model, known_model_keys | {"in_channels"}, set())
@@ -820,6 +975,8 @@ def config_for_persistence(
             "iterations", "iterations_csv", "static_patch_iterations", "smooth", "cldice_smooth",
         },
         "multiclass_adaptive_patch_ce_dice_loci_cldice": {
+            "weighting", "fixed_weights", "focal_gamma", "focal_alpha",
+            "tversky_alpha", "tversky_beta", "tversky_smooth", "tversky_eps",
             "patch_type_weights", "iterations", "iterations_csv",
             "static_patch_iterations", "smooth", "cldice_smooth",
         },
@@ -885,19 +1042,14 @@ def config_for_persistence(
 
     split = persisted.get("split", {})
     split_mode = str(split.get("mode", "")).lower()
-    if split_mode not in {"kfold", "csv_kfold"}:
+    split.pop("val_source_ids", None)
+    split.pop("test_source_ids", None)
+    if split_mode != "leave_one_group_out":
+        persisted.pop("leave_one_out", None)
+    if split_mode not in {"kfold", "csv_kfold", "leave_one_group_out"}:
         persisted.pop("cv", None)
-    if split_mode == "csv":
-        split.pop("val_source_ids", None)
-        split.pop("test_source_ids", None)
-    elif split_mode == "train_val":
+    if split_mode == "kfold":
         split.pop("csv_path", None)
-    elif split_mode == "csv_kfold":
-        split.pop("val_source_ids", None)
-        split.pop("test_source_ids", None)
-    elif split_mode == "kfold":
-        for key in ("csv_path", "val_source_ids", "test_source_ids"):
-            split.pop(key, None)
 
     if training_date is not None:
         persisted.pop("training_date", None)

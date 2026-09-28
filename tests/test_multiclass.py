@@ -373,6 +373,7 @@ class MulticlassPipelineTests(unittest.TestCase):
         ) / 4
         expected_loci_cldice = (0.25 * 0.8 + 0.25 * 0.4) / 4
 
+        torch.testing.assert_close(parts["cross_entropy"], ce.mean())
         torch.testing.assert_close(parts["weighted_cross_entropy"], expected_ce)
         torch.testing.assert_close(parts["weighted_loci_dice"], expected_loci_dice)
         torch.testing.assert_close(
@@ -409,14 +410,157 @@ class MulticlassPipelineTests(unittest.TestCase):
             set(ADAPTIVE_PATCH_WEIGHTS),
         )
 
-    def test_adaptive_patch_loss_rejects_weights_that_do_not_sum_to_one(self) -> None:
+    def test_fixed_loss_matches_explicit_formula_on_all_patch_types(self) -> None:
+        from src.metrics.segmentation import soft_cldice_scores_from_probabilities
+        from src.utils.config import config_for_persistence
+
+        torch.manual_seed(17)
+        config = load_config("multiclass-config-segformer.yaml")
+        self.assertEqual(build_loss(config["loss"]).weighting, "adaptive")
+        config["loss"]["weighting"] = "fixed"
+        for weights in (
+            dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS[:4], 0.25),
+            dict(zip(MulticlassAdaptivePatchLoss._TERMS[:4], (0.1, 0.2, 0.3, 0.4))),
+        ):
+            config["loss"]["fixed_weights"] = weights
+            persisted = config_for_persistence(config)
+            self.assertEqual(persisted["loss"]["fixed_weights"], weights)
+            self.assertIn("patch_type_weights", persisted["loss"])
+            loss_fn = build_loss(persisted["loss"])
+            logits = torch.randn(4, 3, 8, 8, requires_grad=True)
+            targets = torch.zeros(4, 8, 8, dtype=torch.long)
+            targets[1, 1:4, 1:4] = 2
+            targets[2:, 1:4, 1:4] = 1
+            targets[3, 5:7, 5:7] = 2
+            iterations = torch.tensor([1, 2, 3, 4])
+            probabilities = logits.softmax(1)
+            ce = torch.nn.functional.cross_entropy(logits, targets)
+            dice = []
+            for class_id in (1, 2):
+                p = probabilities[:, class_id].flatten(1)
+                y = (targets == class_id).float().flatten(1)
+                dice.append((1 - (2 * (p * y).sum(1) + 1e-6)
+                             / (p.sum(1) + y.sum(1) + 1e-6)).mean())
+            cldice = (1 - soft_cldice_scores_from_probabilities(
+                probabilities[:, 1:2], (targets == 1).float().unsqueeze(1),
+                iterations=iterations, smooth=1.0,
+            )).mean()
+            expected = sum(w * term for w, term in zip(weights.values(), (ce, *dice, cldice)))
+            actual, parts = loss_fn.forward_with_components(
+                logits, targets, iterations,
+                soft_cldice_sample_mask=torch.tensor([False, False, True, True]),
+            )
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(actual, sum(v for k, v in parts.items() if k.startswith("weighted_")))
+            grad = torch.autograd.grad(actual, logits, retain_graph=True)[0]
+            torch.testing.assert_close(grad, torch.autograd.grad(expected, logits)[0])
+            self.assertTrue(torch.isfinite(grad).all())
+            self.assertTrue((grad.flatten(1).abs().sum(1) > 0).all())
+
+    def test_fixed_loss_rejects_invalid_weights_and_selector(self) -> None:
+        config = load_config("multiclass-config-segformer.yaml")["loss"]
+        with self.assertRaisesRegex(ValueError, "weighting"):
+            build_loss(dict(config, weighting="typo"))
+        for weights in ({}, {"cross_entropy": 1.0},
+                        dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS, 0.5),
+                        dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS, float("nan")),
+                        dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS, -0.25)):
+            with self.subTest(weights=weights), self.assertRaisesRegex(ValueError, "fixed_weights"):
+                build_loss(dict(config, weighting="fixed", fixed_weights=weights))
+
+    def test_focal_formula_gradients_and_gamma_zero(self) -> None:
+        torch.manual_seed(92)
+        logits = torch.randn(4, 3, 5, 6, requires_grad=True)
+        targets = torch.randint(0, 3, (4, 5, 6))
+        rows = {name: dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS, 0.0)
+                for name in MulticlassAdaptivePatchLoss._PATCH_TYPES}
+        for row in rows.values():
+            row["focal"] = 1.0
+        for gamma, alpha in ((0.0, None), (2.0, None), (2.0, [0.2, 0.3, 0.5])):
+            with self.subTest(gamma=gamma, alpha=alpha):
+                loss_fn = MulticlassAdaptivePatchLoss(rows, focal_gamma=gamma, focal_alpha=alpha)
+                actual, parts = loss_fn.forward_with_components(logits, targets)
+                pt = logits.softmax(1).gather(1, targets[:, None]).squeeze(1)
+                expected = -(1 - pt).pow(gamma) * pt.log()
+                if alpha is not None:
+                    expected = expected * torch.tensor(alpha)[targets]
+                expected = expected.mean()
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(parts["focal"], expected)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, logits, retain_graph=True)[0],
+                    torch.autograd.grad(expected, logits, retain_graph=True)[0],
+                )
+                if gamma == 0:
+                    torch.testing.assert_close(actual, torch.nn.functional.cross_entropy(logits, targets))
+
+    def test_zero_weight_terms_are_not_computed(self) -> None:
+        logits = torch.randn(4, 3, 4, 4, requires_grad=True)
+        targets = torch.zeros(4, 4, 4, dtype=torch.long)
+        targets[1] = 2
+        targets[2] = 1
+        targets[3, :2] = 1
+        targets[3, 2:] = 2
+        rows = {name: dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS, 0.0)
+                for name in MulticlassAdaptivePatchLoss._PATCH_TYPES}
+        for row in rows.values():
+            row["focal"] = 1.0
+        for mode in ("adaptive", "fixed"):
+            loss_fn = MulticlassAdaptivePatchLoss(rows, weighting=mode, fixed_weights=rows["background_only"])
+            with patch("src.losses.combined.F.cross_entropy", side_effect=AssertionError("CE called")), \
+                 patch.object(loss_fn, "_dice_losses", side_effect=AssertionError("Dice called")), \
+                 patch("src.losses.combined.soft_cldice_scores_from_probabilities", side_effect=AssertionError("clDice called")), \
+                 patch("src.losses.combined.torch.softmax", side_effect=AssertionError("overlap softmax called")):
+                total, parts = loss_fn.forward_with_components(logits, targets)
+                total.backward()
+                self.assertEqual(parts["cross_entropy"].item(), 0.0)
+        # Mixed rows must compute each classification loss only on enabled samples.
+        rows["background_only"]["cross_entropy"] = 1.0
+        rows["background_only"]["focal"] = 0.0
+        loss_fn = MulticlassAdaptivePatchLoss(rows)
+        with patch("src.losses.combined.F.cross_entropy", wraps=torch.nn.functional.cross_entropy) as ce, \
+             patch.object(loss_fn, "_focal_losses", wraps=loss_fn._focal_losses) as focal:
+            loss_fn(logits, targets)
+            self.assertEqual(ce.call_args.args[0].shape[0], 1)
+            self.assertEqual(focal.call_args.args[0].shape[0], 3)
+        for row in rows.values():
+            row["cross_entropy"], row["focal"] = 1.0, 0.0
+        loss_fn = MulticlassAdaptivePatchLoss(rows)
+        with patch.object(loss_fn, "_focal_losses", side_effect=AssertionError("focal called")):
+            loss_fn(logits, targets)
+
+    def test_focal_config_validation_and_extreme_logits(self) -> None:
+        config = load_config("multiclass-config-segformer.yaml")
+        from src.utils.config import config_for_persistence
+        persisted = config_for_persistence(config)["loss"]
+        self.assertEqual(persisted["focal_gamma"], 2.0)
+        self.assertIsNone(persisted["focal_alpha"])
+        for options in ({"focal_gamma": -1}, {"focal_gamma": float("nan")},
+                        {"focal_alpha": 0.25}, {"focal_alpha": [1, 2]},
+                        {"focal_alpha": [1, -1, 1]}, {"focal_alpha": [1, float("inf"), 1]}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                build_loss(dict(persisted, **options))
+        rows = {name: dict.fromkeys(MulticlassAdaptivePatchLoss._TERMS, 0.0)
+                for name in MulticlassAdaptivePatchLoss._PATCH_TYPES}
+        for row in rows.values():
+            row["focal"] = 1.0
+        logits = torch.tensor([[[[1000., -1000.]], [[-1000., 1000.]], [[0., 0.]]]], requires_grad=True)
+        for gamma in (0.0, 0.5, 2.0):
+            loss = MulticlassAdaptivePatchLoss(rows, focal_gamma=gamma)(
+                logits, torch.zeros(1, 1, 2, dtype=torch.long)
+            )
+            loss.backward()
+            self.assertTrue(torch.isfinite(loss))
+            self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_adaptive_patch_loss_rejects_zero_total_weights(self) -> None:
         invalid = {
             patch_type: dict(weights)
             for patch_type, weights in ADAPTIVE_PATCH_WEIGHTS.items()
         }
-        invalid["background_only"]["cross_entropy"] = 0.5
+        invalid["background_only"]["cross_entropy"] = 0.0
 
-        with self.assertRaisesRegex(ValueError, "must sum to 1.0"):
+        with self.assertRaisesRegex(ValueError, "positive total weight"):
             MulticlassAdaptivePatchLoss(invalid)
 
     def test_softmax_stitching_argmax_and_per_class_metrics(self) -> None:
@@ -486,6 +630,13 @@ class MulticlassPipelineTests(unittest.TestCase):
             self.assertAlmostEqual(result["mean_iou_join"], 1.0)
             self.assertEqual(result["num_join_images"], 1)
             self.assertEqual(result["threshold"], "argmax")
+            with (root / "evaluation" / "test_metrics.csv").open(newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            for name in ("f1_loci", "f1_inoculum", "precision_macro_foreground",
+                         "recall_macro_foreground", "f1_macro_foreground"):
+                self.assertAlmostEqual(result[f"mean_{name}"], 1.0)
+                self.assertAlmostEqual(float(rows[0][name]), 1.0)
+                self.assertAlmostEqual(float(rows[-1][name]), 1.0)
             for relative in (
                 "masks/test_mask.png", "overlays/test_overlay.png",
                 "probabilities/test_prob_loci.png",
@@ -656,7 +807,7 @@ class MulticlassPipelineTests(unittest.TestCase):
                     "crop_patch_grid": [1, 1], "min_foreground_ratio": 0.1,
                     "max_foreground_ratio": 0.3, "selection_seed": 1,
                 },
-                "split": {"mode": "train_val"},
+                "split": {"mode": "csv"},
             }
             entry = CheckpointEntry(
                 fold=0, checkpoint="best.pt", path=root / "best.pt",
@@ -694,6 +845,129 @@ class MulticlassPipelineTests(unittest.TestCase):
             self.assertTrue((output / "summary.json").is_file())
             self.assertTrue(any((output / "masks").glob("*_mask.png")))
             self.assertEqual(len(list((output / "probabilities").glob("*.png"))), 2)
+
+
+class LociTverskyTests(unittest.TestCase):
+    @staticmethod
+    def rows(weight: float = 1.0) -> dict:
+        # Non-loci rows intentionally carry a nonzero weight to test the gate.
+        return {name: dict(cross_entropy=0.0, dice_loci=0.0,
+                           dice_inoculum=0.0, loci_cldice=0.0, tversky_loci=weight)
+                for name in MulticlassAdaptivePatchLoss._PATCH_TYPES}
+
+    @staticmethod
+    def targets() -> torch.Tensor:
+        targets = torch.zeros(4, 3, 4, dtype=torch.long)
+        targets[1] = 2
+        targets[2, :2] = 1
+        targets[3, :1] = 1
+        targets[3, 1:] = 2
+        return targets
+
+    def test_matches_smp_per_sample_and_gradients(self):
+        from segmentation_models_pytorch.losses import TverskyLoss
+        targets = self.targets()
+        logits = torch.randn(4, 3, 3, 4, generator=torch.Generator().manual_seed(18),
+                             requires_grad=True)
+        reference = TverskyLoss(mode="multiclass", classes=[1],
+                                alpha=.3, beta=.7, smooth=1e-6, eps=1e-7)
+        for mode in ("adaptive", "fixed"):
+            loss_fn = MulticlassAdaptivePatchLoss(
+                self.rows(), weighting=mode, fixed_weights=self.rows()["loci_only"])
+            actual, parts = loss_fn.forward_with_components(logits, targets)
+            expected = sum(reference(logits[i:i+1], targets[i:i+1]) for i in (2, 3)) / 4
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(parts["loci_tversky"], expected)
+            torch.testing.assert_close(parts["weighted_loci_tversky"], expected)
+            grad = torch.autograd.grad(actual, logits, retain_graph=True)[0]
+            ref_grad = torch.autograd.grad(expected, logits, retain_graph=True)[0]
+            torch.testing.assert_close(grad, ref_grad)
+            self.assertEqual(grad[:2].count_nonzero().item(), 0)
+            self.assertGreater(grad[2:].abs().sum().item(), 0)
+            singles = torch.stack([loss_fn(logits[i:i+1], targets[i:i+1]) for i in range(4)]).mean()
+            torch.testing.assert_close(actual, singles)
+            torch.testing.assert_close(
+                grad, torch.autograd.grad(singles, logits, retain_graph=True)[0])
+
+    def test_weighting_metrics_and_inoculum_is_negative_for_loci(self):
+        from src.metrics.loss_components import loss_component_metrics
+        targets = self.targets()
+        logits = torch.randn(4, 3, 3, 4, requires_grad=True)
+        rows = self.rows()
+        for row in rows.values():
+            row["cross_entropy"] = .4
+        rows["loci_only"]["tversky_loci"] = .2
+        rows["loci_and_inoculum"]["tversky_loci"] = .8
+        config = {"name": "multiclass_adaptive_patch_ce_dice_loci_cldice",
+                  "patch_type_weights": rows}
+        loss_fn = build_loss(config)
+        total, parts = loss_fn.forward_with_components(logits, targets)
+        raw = loss_fn._tversky_losses(
+            logits[2:].softmax(1)[:, 1:2], (targets[2:] == 1).float().unsqueeze(1))
+        torch.testing.assert_close(parts["weighted_loci_tversky"], (.2 * raw[0] + .8 * raw[1]) / 4)
+        torch.testing.assert_close(total, sum(v for k, v in parts.items() if k.startswith("weighted_")))
+        metrics = loss_component_metrics(logits, targets, config)
+        self.assertAlmostEqual(metrics["weighted_loci_tversky_loss"],
+                               parts["weighted_loci_tversky"].item())
+        changed = targets.clone()
+        changed[changed == 2] = 0
+        # On the mixed patch, class 2 and background are both non-loci pixels.
+        torch.testing.assert_close(loss_fn(logits[3:], targets[3:]) - .4 * torch.nn.functional.cross_entropy(logits[3:], targets[3:]),
+                                   4 * parts["weighted_loci_tversky"] - .2 * raw[0])
+        torch.testing.assert_close(
+            loss_fn._tversky_losses(logits[3:].softmax(1)[:, 1:2], (targets[3:] == 1).float().unsqueeze(1)),
+            loss_fn._tversky_losses(logits[3:].softmax(1)[:, 1:2], (changed[3:] == 1).float().unsqueeze(1)))
+
+    def test_zero_weight_and_empty_loci_skip_computation(self):
+        logits = torch.full((2, 3, 3, 4), float("nan"), requires_grad=True)
+        loss_fn = MulticlassAdaptivePatchLoss(self.rows())
+        with patch.object(loss_fn, "_tversky_losses", side_effect=AssertionError("evaluated")):
+            loss = loss_fn(logits, self.targets()[:2])
+            self.assertEqual(loss.item(), 0)
+            loss.backward()
+            self.assertTrue(torch.isfinite(logits.grad).all())
+        rows = self.rows(0)
+        for row in rows.values():
+            row["cross_entropy"] = 1
+        loss_fn = MulticlassAdaptivePatchLoss(rows)
+        with patch.object(loss_fn, "_tversky_losses", side_effect=AssertionError("evaluated")):
+            loss_fn(torch.randn(4, 3, 3, 4), self.targets())
+
+    def test_tversky_smoothing_dice_equivalence_and_extremes(self):
+        loss_fn = MulticlassAdaptivePatchLoss(
+            self.rows(), tversky_alpha=.5, tversky_beta=.5,
+            smooth=1e-6, tversky_smooth=5e-7)
+        target = (self.targets()[2:] == 1).float().unsqueeze(1)
+        probability = torch.rand_like(target)
+        torch.testing.assert_close(loss_fn._tversky_losses(probability, target),
+                                   loss_fn._dice_losses(probability, target))
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            logits = torch.tensor([[[[1000., -1000.]], [[-1000., 1000.]],
+                                    [[0., 0.]]]], dtype=dtype, requires_grad=True)
+            loss = loss_fn(logits, torch.tensor([[[1, 0]]]))
+            loss.backward()
+            self.assertTrue(torch.isfinite(loss))
+            self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_parameters_validation_persistence_and_old_config_compatibility(self):
+        from src.utils.config import config_for_persistence
+        persisted = config_for_persistence(load_config("multiclass-config-segformer.yaml"))["loss"]
+        for key, value in (("tversky_alpha", .3), ("tversky_beta", .7),
+                           ("tversky_smooth", 1e-6), ("tversky_eps", 1e-7)):
+            self.assertEqual(persisted[key], value)
+        for kwargs in ({"tversky_alpha": -1}, {"tversky_beta": float("nan")},
+                       {"tversky_alpha": 0, "tversky_beta": 0},
+                       {"tversky_smooth": -1}, {"tversky_eps": 0},
+                       {"tversky_eps": float("inf")}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                MulticlassAdaptivePatchLoss(self.rows(), **kwargs)
+        legacy = MulticlassAdaptivePatchLoss(ADAPTIVE_PATCH_WEIGHTS)
+        explicit = {name: dict(row, focal=0., tversky_loci=0.)
+                    for name, row in ADAPTIVE_PATCH_WEIGHTS.items()}
+        logits = torch.randn(4, 3, 3, 4)
+        torch.testing.assert_close(legacy(logits, self.targets()),
+                                   MulticlassAdaptivePatchLoss(explicit)(logits, self.targets()))
+
 
 if __name__ == "__main__":
     unittest.main()

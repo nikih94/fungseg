@@ -75,7 +75,7 @@ def clean_incomplete_folds(run_dir: Path, first_incomplete: int, total_folds: in
     for fold in range(first_incomplete, total_folds):
         for path in (
             run_dir / f"fold_{fold}",
-            run_dir / "test-evaluation" / f"fold_{fold}",
+            (run_dir / "test-evaluation" if total_folds == 1 else run_dir / "test-evaluation" / f"fold_{fold}"),
         ):
             if path.exists():
                 shutil.rmtree(path)

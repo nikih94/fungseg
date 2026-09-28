@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 from PIL import Image
 from tqdm.auto import tqdm
 
@@ -15,7 +16,7 @@ from src.models.wrappers import extract_logits
 from src.patching import _compute_positions, crop_and_pad_array
 from src.utils.checkpoint import load_checkpoint
 from src.utils.config import load_config
-from src.utils.io import ensure_dir, save_mask_image
+from src.utils.io import ensure_dir, save_mask_image, load_rgb_image, _repair_raw_16bit_tiff_tiles
 
 
 Image.MAX_IMAGE_PIXELS = None
@@ -71,28 +72,6 @@ def save_rgb_image(path: Path, image_array: np.ndarray) -> None:
     Image.fromarray(image_array.astype(np.uint8)).save(path)
 
 
-def _repair_raw_16bit_tiff_tiles(image: Image.Image) -> None:
-    if image.format != "TIFF" or image.mode != "I;16":
-        return
-
-    repaired_tiles = []
-    for tile in image.tile:
-        if tile[0] == "raw":
-            tile = tile._replace(args=("I;16", 0, 1))
-        repaired_tiles.append(tile)
-    image.tile = repaired_tiles
-
-
-def load_rgb_image(image_path: Path) -> np.ndarray:
-    with Image.open(image_path) as image:
-        _repair_raw_16bit_tiff_tiles(image)
-        if image.format == "TIFF" and image.mode == "I;16":
-            grayscale = np.asarray(image).astype(np.uint16, copy=False)
-            grayscale_8bit = (grayscale >> 8).astype(np.uint8)
-            return np.repeat(grayscale_8bit[..., np.newaxis], 3, axis=2)
-        return np.array(image.convert("RGB"))
-
-
 def predict_probabilities_on_image(
     model, image_path: Path, config: dict, device: torch.device
 ) -> np.ndarray:
@@ -131,10 +110,11 @@ def predict_probabilities_on_image(
             transformed = transforms(image=patch, mask=np.zeros((patch.shape[0], patch.shape[1]), dtype=np.float32))
             image_tensor = transformed["image"].unsqueeze(0).to(device)
             logits = extract_logits(model(image_tensor))
-            if multiclass:
-                probabilities = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy().astype(np.float32)
-            else:
-                probabilities = torch.sigmoid(logits).squeeze().cpu().numpy().astype(np.float32)
+            probabilities = torch.softmax(logits, dim=1) if multiclass else torch.sigmoid(logits)
+            if probabilities.shape[-2:] != (patch_size, patch_size):
+                probabilities = F.interpolate(probabilities, size=(patch_size, patch_size), mode="bilinear", align_corners=False)
+            probabilities = probabilities[0] if multiclass else probabilities[0, 0]
+            probabilities = probabilities.cpu().numpy().astype(np.float32)
             valid_height = min(patch_size, height - y)
             valid_width = min(patch_size, width - x)
             if multiclass:

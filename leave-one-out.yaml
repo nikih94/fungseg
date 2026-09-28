@@ -1,0 +1,376 @@
+# Leave-one-group-out SegFormer experiment.
+# Run:      venv/bin/python -m src.leave_one_out --config leave-one-out.yaml
+# Preview:  add --validate-only to check the groups and number of training jobs.
+# Resume:   venv/bin/python -m src.leave_one_out --resume-run <run-directory>
+#
+# The current setting trains one model per held-out strain (fast mode). To use
+# inner cross-validation, change leave_one_out.mode near the end from fast to
+# nested. The cv, validation, and scheduler settings below then become active.
+# Both modes use all usable images in the metadata CSV regardless of their
+# original train/validation/test labels; each complete group is held out once.
+# A completed run writes per-group evaluations and a root comparison/ directory.
+project:
+  name: fungi_segformer_leave_one_out
+segmentation:
+  mode: multiclass
+  classes:
+    background: 0
+    loci: 1
+    inoculum: 2
+  overlap_precedence: inoculum
+paths:
+  images_dir: data/images
+  mask_dirs:
+    loci: data/loci_masks
+    inoculum: data/inoculum_masks
+  runs_dir: runs
+  outputs_dir: outputs
+join_masks:
+  # Evaluation can use available join masks even when training does not merge them.
+  enabled: false
+  masks_dir: data/join_masks
+  merge_with_loci: false
+  evaluation_enabled: true
+data:
+  image_extensions:
+  - .png
+  - .jpg
+  - .jpeg
+  - .tif
+  - .tiff
+  use_fives: false
+  # Workers, batch size, and patch caching affect training speed and memory use.
+  num_workers: 16
+  persistent_workers: false
+  prefetch_factor: 4
+  pin_memory: true
+  batch_size: 4
+  image_size: null
+  train_patch_cache:
+    enabled: true
+patching:
+  # Training patch geometry and foreground sampling are shared by both modes.
+  patch_size: 768
+  overlap: 384
+  stride: 512
+  filter_empty_patches: true
+  mask_threshold: 127
+  min_foreground_pixels: 128
+  image_resampling: lanczos
+  mask_resampling: foreground_preserving
+  train:
+    random_offset:
+      enabled: true
+      max_fraction_of_patch: 0.5
+    background_only:
+      enabled: true
+      percentage_of_background: 15.0
+    scaled_context:
+      enabled: false
+      probability: 0.4
+      max_scale: 4.0
+      beta_alpha: 1.0
+      beta_beta: 2.0
+      containment_filter:
+        enabled: true
+        threshold: 0.8
+        preserve_normal_patches: true
+  validation:
+    random_offset:
+      enabled: false
+    scaled_context:
+      enabled: false
+validation:
+  # Inner folds use full-image validation in nested mode. Fast mode and each
+  # final refit train without a validation set.
+  start_epoch: 1
+  full_image:
+    enabled: true
+    patch_cache:
+      enabled: true
+    batch_size: 8
+    interval_epochs: 1
+    selection: all
+    max_images: null
+    loss:
+      patch_selection: non_overlapping
+    composite_metrics:
+      balanced:
+        weights:
+          dice_loci_per_image: 0.3333333333333333
+          dice_inoculum_per_image: 0.3333333333333333
+          cldice_per_image: 0.3333333333333333
+    soft_cldice_foreground_only: true
+augmentations:
+  normalize:
+    mean:
+    - 0.485
+    - 0.456
+    - 0.406
+    std:
+    - 0.229
+    - 0.224
+    - 0.225
+  train:
+    horizontal_flip_p: 0.8
+    vertical_flip_p: 0.5
+    random_rotate_90_p: 0.8
+    affine:
+      translate_x:
+      - -0.02
+      - 0.02
+      translate_y:
+      - -0.02
+      - 0.02
+      scale:
+      - 0.9
+      - 1.1
+      rotate:
+      - -10
+      - 10
+      p: 0.4
+    random_brightness_contrast:
+      brightness_limit:
+      - -0.15
+      - 0.15
+      contrast_limit:
+      - -0.15
+      - 0.15
+      p: 0.2
+    random_gamma:
+      gamma_limit:
+      - 90
+      - 110
+      p: 0.2
+    clahe:
+      clip_limit:
+      - 1.0
+      - 2.0
+      tile_grid_size:
+      - 8
+      - 8
+      p: 0.1
+    blur:
+      gaussian_blur_limit:
+      - 3
+      - 5
+      gaussian_sigma_limit:
+      - 0.2
+      - 0.8
+      defocus_radius:
+      - 2
+      - 3
+      defocus_alias_blur:
+      - 0.1
+      - 0.3
+      p: 0.1
+    gauss_noise_p: 0.05
+cv:
+  # Nested mode only: four inner folds per held-out group. Fast mode skips them.
+  n_splits: 4
+  shuffle_groups: true
+  random_state: 42
+split:
+  # Keep this split mode for both leave-one-out variants. Change group_column
+  # to medium to hold out one medium at a time instead of one strain.
+  mode: leave_one_group_out
+  csv_path: data/image_splits.csv
+  group_column: medium # strain
+model:
+  name: segformer_mit_b3
+  in_channels: 3
+  num_classes: 3
+  encoder_name: mit_b3
+  encoder_weights: imagenet
+  encoder_depth: 5
+  decoder_segmentation_channels: 256
+  upsampling: 4
+  refinement:
+    enabled: false
+    shallow_channels:
+    - 16
+    - 32
+    refine_half_channels:
+    - 128
+    - 64
+    refine_full_channels:
+    - 32
+    - 32
+loss:
+  name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: adaptive
+  focal_gamma: 2.0
+  focal_alpha: null
+  tversky_alpha: 0.3
+  tversky_beta: 0.7
+  tversky_smooth: 1.0e-06
+  tversky_eps: 1.0e-07
+  fixed_weights:
+    cross_entropy: 0.0
+    focal: 0.25
+    dice_loci: 0.25
+    tversky_loci: 0.0
+    dice_inoculum: 0.25
+    loci_cldice: 0.25
+  patch_type_weights:
+    background_only:
+      cross_entropy: 1.0
+      focal: 0.0
+      dice_loci: 0.0
+      tversky_loci: 0.0
+      dice_inoculum: 0.0
+      loci_cldice: 0.0
+    inoculum_only:
+      cross_entropy: 0.5
+      focal: 0.0
+      dice_loci: 0.0
+      tversky_loci: 0.0
+      dice_inoculum: 0.5
+      loci_cldice: 0.0
+    loci_only:
+      cross_entropy: 0.3333333333333333
+      focal: 0.0
+      dice_loci: 0.3333333333333333
+      tversky_loci: 0.0
+      dice_inoculum: 0.0
+      loci_cldice: 0.3333333333333333
+    loci_and_inoculum:
+      cross_entropy: 0.25
+      focal: 0.0
+      dice_loci: 0.25
+      tversky_loci: 0.0
+      dice_inoculum: 0.25
+      loci_cldice: 0.25
+  iterations: 140
+  iterations_csv: null
+  static_patch_iterations:
+    enabled: true
+    margin_iterations: 10
+    round_up_to: 10
+  smooth: 1.0e-06
+  cldice_smooth: 1.0
+optimizer:
+  # Initial rates for inner training and epoch 1 of the fast fixed schedule.
+  name: adamw
+  encoder_lr: 1.0e-05
+  decoder_lr: 0.0001
+  weight_decay: 0.0001
+scheduler:
+  # Nested inner folds use this plateau scheduler on val_loss. Fast mode and
+  # final refits use their frozen schedules instead.
+  name: reduce_on_plateau
+  mode: min
+  factor: 0.5
+  patience: 6
+  threshold: 0.001
+  threshold_mode: abs
+  min_lr:
+    encoder: 1.0e-07
+    decoder: 1.0e-06
+  monitor: val_loss
+early_stopping:
+  # Keep disabled: nested inner folds use the full epoch budget, and fast/refit
+  # stages have no validation metric on which to stop.
+  enabled: false
+  monitor: balanced
+  mode: max
+  patience: 8
+  min_delta: 0.001
+  start_epoch: 8
+checkpointing:
+  # Fast mode saves refit/final.pt at its final epoch even with save_last: false.
+  # Nested inner folds save best_balanced.pt; final refits save final.pt.
+  primary: balanced
+  save_last: false
+  interval:
+    enabled: false
+    interval_epochs: 10
+  explicit_epochs:
+    # The list below has no effect while enabled is false.
+    enabled: false
+    epochs:
+    - 1
+    - 2
+    - 3
+    - 5
+    - 8
+    - 12
+    - 17
+    - 25
+    - 32
+    - 40
+  tracin_learning_rate:
+    group_name: decoder
+    timing: used_during_epoch
+  selections:
+    val_loss:
+      enabled: false
+      filename: best_val_loss.pt
+      monitor: val_loss
+      mode: min
+    balanced:
+      enabled: true
+      filename: best_balanced.pt
+      monitor: val_balanced
+      mode: max
+train:
+  # Fast mode trains for exactly this many epochs. Nested mode gives each inner
+  # fold this budget, then selects the final refit length from validation scores.
+  epochs: 30
+  mixed_precision: true
+  grad_clip: 1.0
+  threshold: 0.5
+  seed: 42
+  device: auto
+  use_tqdm: true
+  compute_hard_cldice_metrics: false
+inference:
+  decision: argmax
+  save_probabilities: true
+test_evaluation:
+  # The leave-one-out CLI evaluates every final.pt on its held-out group after
+  # training and writes per-image artifacts. Its outer evaluation is required;
+  # this enabled flag belongs to ordinary src.train test evaluation.
+  enabled: true
+  include_last_checkpoint: false
+  threshold_sweep: false
+qualitative_evaluation:
+  enabled: false
+  data_root: null
+  split: test
+  crop_patch_grid:
+  - 3
+  - 3
+  min_foreground_ratio: 0.005
+  max_foreground_ratio: 0.15
+  selection_seed: 42
+  max_checkpoints: null
+leave_one_out:
+  # fast: one training job per outer group, all remaining images, no inner CV.
+  # nested: inner CV selects the final epoch and learning-rate reductions,
+  #         followed by a fresh refit on all remaining images.
+  mode: fast
+  # These policy settings are used only when mode is nested.
+  epoch_selection:
+    monitor: balanced
+    mode: max
+  lr_schedule:
+    aggregation: median
+    minimum_fold_fraction: 0.75
+  evaluate_inner_checkpoints: true
+  fast:
+    # Fast mode only. start_epoch is the FIRST epoch using each pair of rates.
+    # The first pair must equal optimizer.encoder_lr / optimizer.decoder_lr.
+    # With train.epochs: 30, epochs 1-19 use the first pair and 20-30 use the
+    # second. The epoch-39 entry is dormant unless train.epochs reaches 39;
+    # beyond the final entry, its rates continue for later epochs.
+    lr_schedule:
+    - start_epoch: 1
+      encoder_lr: 1.0e-05
+      decoder_lr: 0.0001
+    - start_epoch: 20
+      encoder_lr: 5.0e-06
+      decoder_lr: 5.0e-05
+    - start_epoch: 39
+      encoder_lr: 2.5e-06
+      decoder_lr: 2.5e-05

@@ -1,0 +1,121 @@
+version: 1
+
+seed: 42
+batch_size: 4
+device: auto
+show_progress: true
+
+# These must match the completed run's saved loss settings exactly. The analysis
+# aborts on a mismatch so influence is never computed for a different objective.
+loss:
+  name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: adaptive #fixed # adaptive # adaptive or fixed; both weight tables remain available
+  focal_gamma: 2.0
+  focal_alpha: null # Optional [background, loci, inoculum] class weights.
+  tversky_alpha: 0.3 # False-positive penalty for loci.
+  tversky_beta: 0.7 # False-negative penalty for loci.
+  tversky_smooth: 1.0e-6 # Additive numerator/denominator smoothing.
+  tversky_eps: 1.0e-7 # Denominator floor; distinct from smoothing.
+  fixed_weights:
+    cross_entropy: 0.0
+    focal: 0.25
+    dice_loci: 0.25
+    tversky_loci: 0.0 # Optional in fixed mode; still restricted to loci-bearing patches.
+    dice_inoculum: 0.25
+    loci_cldice: 0.25
+  patch_type_weights:
+    background_only:
+      cross_entropy: 1.0
+      focal: 0.0
+      dice_loci: 0.0
+      tversky_loci: 0.0
+      dice_inoculum: 0.0
+      loci_cldice: 0.0
+    inoculum_only:
+      cross_entropy: 0.5
+      focal: 0.0
+      dice_loci: 0.0
+      tversky_loci: 0.0
+      dice_inoculum: 0.5
+      loci_cldice: 0.0
+    loci_only:
+      cross_entropy: 0.3333333333333333
+      focal: 0.0
+      dice_loci: 0.3333333333333333
+      tversky_loci: 0.0 # Additional literal weight; other components stay unchanged.
+      dice_inoculum: 0.0
+      loci_cldice: 0.3333333333333333
+    loci_and_inoculum:
+      cross_entropy: 0.25
+      focal: 0.0
+      dice_loci: 0.25
+      tversky_loci: 0.0
+      dice_inoculum: 0.25
+      loci_cldice: 0.25
+  iterations: 140
+  iterations_csv: null
+  static_patch_iterations:
+    enabled: true
+    margin_iterations: 10
+    round_up_to: 10
+  smooth: 1.0e-6
+  cldice_smooth: 1.0
+
+
+sampling:
+  patches_per_image: 24
+  category_quotas:
+    background_only: 2
+    inoculum_only: 1
+    loci_and_inoculum: 3
+    loci_only: 18
+  shortage_priority: [loci_only, loci_and_inoculum, background_only, inoculum_only]
+
+checkpoints:
+  selection: null # Or balanced / val_loss; CLI --checkpoint-selection overrides this.
+  epochs: null
+  require_all_configured: true
+  learning_rate_group: auto # Saved optimizer-group rate for each layer; decoder reproduces legacy weighting.
+
+# Choose ONE layers block. The active default analyzes the final classifier only.
+# "last_n" counts eligible Conv2d/Linear modules in model registration order;
+# this is not necessarily their execution order during a forward pass.
+# Scopes: all, encoder, decoder (including refinement but excluding the head), head.
+# List exact names, order, parameter counts, and unsupported layers first:
+# python -m src.analysis.tracin --config tracin-config.yaml \
+#   --run-dir runs/YOUR_RUN --list-layers
+layers:
+  mode: last_n
+  scope: head
+  count: 1
+# Example: the last 3 eligible layers anywhere in the model (often decoder + head):
+# layers:
+#   mode: last_n
+#   scope: all
+#   count: 3
+# Example: the last 2 eligible encoder layers only:
+# layers:
+#   mode: last_n
+#   scope: encoder
+#   count: 2
+# Example: the last 2 eligible decoder/refinement layers, excluding the head:
+# layers:
+#   mode: last_n
+#   scope: decoder
+#   count: 2
+# Example: exact layers, in the listed order. These names fit this SegFormer
+# experiment; use --list-layers to check names for another model or run:
+# layers:
+#   mode: names
+#   names: [encoder.block4.2.mlp.fc2, decoder.fuse_stage.0, segmentation_head.0]
+# With more than one layer, the primary influence score sums all contributions.
+# output.write_layer_scores stores each selected layer's contribution separately.
+# checkpoints.learning_rate_group: auto uses each layer's saved optimizer-group rate.
+
+cache:
+  enabled: true
+
+output:
+  directory: null
+  write_patch_pair_scores: true
+  write_layer_scores: true

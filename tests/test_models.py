@@ -14,15 +14,62 @@ from src.metrics.segmentation import multiclass_metrics_from_masks
 from src.models.factory import build_model
 from src.models.hrnet import (
     HRNETV2_W32_CHECKPOINT,
+    HRNETV2_W40_CHECKPOINT,
     MMSegHRNetV2W32,
+    MMSegHRNetV2W40,
 )
 from src.models.segformer_refinement import SegformerMitFullResolutionRefinement
 from src.models.wrappers import extract_logits
 from src.optim.factory import build_optimizer
-from src.utils.config import load_config
+from src.utils.config import config_for_persistence, load_config
 
 
 class ModelFactoryTests(unittest.TestCase):
+    def test_xl_model_factories_and_persisted_configs(self) -> None:
+        cases = (
+            ("HRNet", "hrnetv2_w40", "hrnetv2_w40"),
+            ("Unet++", "unetplusplus_resnet101", "resnet101"),
+            ("deeplabV3+", "deeplabv3plus_resnet101", "resnet101"),
+            ("segformer", "segformer_mit_b4", "mit_b4"),
+        )
+        for filename, name, encoder in cases:
+            with self.subTest(model=name):
+                config = load_config(
+                    f"experiments/model_comparison_XL/multiclass-config-{filename}.yaml"
+                )
+                self.assertEqual(config["model"]["name"], name)
+                self.assertEqual(config["model"]["encoder_name"], encoder)
+                config["model"]["encoder_weights"] = None
+                persisted = config_for_persistence(config)
+                model = build_model(persisted["model"]).eval()
+                with torch.no_grad():
+                    logits = extract_logits(model(torch.zeros(1, 3, 64, 64)))
+                self.assertEqual(tuple(logits.shape), (1, 3, 64, 64))
+                optimizer = build_optimizer(model, config["optimizer"])
+                self.assertEqual(len(optimizer.param_groups), 2)
+                if encoder == "hrnetv2_w40":
+                    self.assertIsInstance(model, MMSegHRNetV2W40)
+                    self.assertEqual(model.encoder.extra["stage4"]["num_channels"], (40, 80, 160, 320))
+                    self.assertEqual(model.decoder.convs[0].conv.in_channels, 600)
+                    self.assertFalse(any(
+                        item["type"] == "Pretrained" for item in model.encoder.init_cfg
+                    ))
+                elif encoder == "resnet101":
+                    self.assertEqual(len(model.encoder.layer3), 23)
+                else:
+                    self.assertEqual(len(model.encoder.block3), 27)
+
+    def test_hrnet_w40_pretrained_checkpoint_and_mismatched_encoder(self) -> None:
+        from src.models.hrnet import _load_mmseg_hrnet_classes
+
+        backbone, _ = _load_mmseg_hrnet_classes()
+        with patch.object(backbone, "init_weights"):
+            model = build_model({"name": "hrnetv2_w40", "encoder_weights": "imagenet"})
+        self.assertEqual(model.encoder.init_cfg["checkpoint"], HRNETV2_W40_CHECKPOINT)
+        self.assertEqual(HRNETV2_W40_CHECKPOINT, "open-mmlab://msra/hrnetv2_w40")
+        with self.assertRaisesRegex(ValueError, "requires encoder_name"):
+            build_model({"name": "hrnetv2_w40", "encoder_name": "hrnetv2_w32"})
+
     def test_multiclass_hrnetv2_w32_pipeline(self) -> None:
         config = load_config("multiclass-config-HRNet.yaml")
         self.assertEqual(config["segmentation"]["mode"], "multiclass")

@@ -15,8 +15,11 @@ from numpy.lib.format import open_memmap
 from PIL import Image
 from torch.utils.data import Dataset
 
+from src.utils.io import load_rgb_image
 from src.data.dataset import compose_multiclass_mask
-from src.data.soft_cldice_iterations import required_soft_skeleton_iterations
+from src.data.soft_cldice_iterations import (
+    required_soft_skeleton_iterations, training_soft_skeleton_iterations,
+)
 from src.patching import OriginalImageRecord, _compute_positions, crop_and_pad_array
 
 
@@ -103,10 +106,15 @@ class StaticPatchCache:
         cache_dir: Path,
         records: list[StaticPatchRecord],
         mask_names: tuple[str, ...],
+        *,
+        iteration_margin: int = 10,
+        iteration_round_up_to: int = 10,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.records = records
         self.mask_names = mask_names
+        self.iteration_margin = iteration_margin
+        self.iteration_round_up_to = iteration_round_up_to
         self._masks: np.ndarray | None = None
 
     def masks(self) -> np.ndarray:
@@ -130,10 +138,15 @@ class StaticValidationPatchCache:
         cache_dir: Path,
         records: list[StaticValidationPatchRecord],
         sources: list[StaticValidationSourceRecord],
+        *,
+        iteration_margin: int = 10,
+        iteration_round_up_to: int = 10,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.records = records
         self.sources = sources
+        self.iteration_margin = iteration_margin
+        self.iteration_round_up_to = iteration_round_up_to
         self._images: np.ndarray | None = None
         self._targets: np.ndarray | None = None
         self._records_by_source: dict[str, list[StaticValidationPatchRecord]] = {}
@@ -335,8 +348,7 @@ def build_static_patch_cache(
 
         for source_records in by_source.values():
             first = source_records[0]
-            with Image.open(first.image_path) as handle:
-                source_image = np.asarray(handle.convert("RGB"), dtype=np.uint8)
+            source_image = load_rgb_image(first.image_path)
             source_masks: dict[str, np.ndarray] = {}
             if segmentation_mode == "multiclass":
                 if not first.mask_paths:
@@ -405,7 +417,10 @@ def build_static_patch_cache(
         raise
 
     completed_records.sort(key=lambda item: item.cache_index)
-    return StaticPatchCache(ready, completed_records, mask_names)
+    return StaticPatchCache(
+        ready, completed_records, mask_names,
+        iteration_margin=iteration_margin, iteration_round_up_to=iteration_round_up_to,
+    )
 
 
 def build_static_validation_patch_cache(
@@ -509,8 +524,7 @@ def build_static_validation_patch_cache(
             by_source.setdefault(record.source_id, []).append(record)
 
         for source_index, original in enumerate(originals):
-            with Image.open(original.image_path) as handle:
-                source_image = np.asarray(handle.convert("RGB"), dtype=np.uint8)
+            source_image = load_rgb_image(original.image_path)
             join_array: np.ndarray | None = None
             if segmentation_mode == "multiclass":
                 if not original.mask_paths:
@@ -598,7 +612,8 @@ def build_static_validation_patch_cache(
 
     completed_records.sort(key=lambda item: item.cache_index)
     return StaticValidationPatchCache(
-        ready, completed_records, source_records
+        ready, completed_records, source_records,
+        iteration_margin=iteration_margin, iteration_round_up_to=iteration_round_up_to,
     )
 
 
@@ -676,7 +691,7 @@ def build_epoch_training_crop_records(
     background_config = train_config.get("background_only", {})
     background_enabled = bool(background_config.get("enabled", False))
     background_percentage = float(
-        background_config.get("percentage_of_foreground", 0.0)
+        background_config.get("percentage_of_background", 0.0)
     )
     masks = cache.masks()
     by_name = {name: index for index, name in enumerate(cache.mask_names)}
@@ -724,6 +739,18 @@ def build_epoch_training_crop_records(
         else:
             foreground = cached[by_name["binary"]] > threshold
         foreground_pixels = int(foreground.sum())
+        # Cropping can remove the closest background, increasing erosion depth.
+        # A cached region count is diagnostic only, not a bound on this crop.
+        crop_iterations = None
+        if static.soft_cldice_iterations is not None:
+            crop_iterations = training_soft_skeleton_iterations(
+                _effective_loci_target(
+                    cached, cache.mask_names, threshold, segmentation_mode,
+                    merge_join_masks,
+                ),
+                margin=cache.iteration_margin,
+                round_up_to=cache.iteration_round_up_to,
+            )
         candidates_by_source.setdefault(static.source_id, []).append(
             CachedTrainingCropRecord(
                 cache_index=static.cache_index,
@@ -735,7 +762,7 @@ def build_epoch_training_crop_records(
                 patch_size=patch_size,
                 foreground_pixels=foreground_pixels,
                 is_background_only=foreground_pixels == 0,
-                soft_cldice_iterations=static.soft_cldice_iterations,
+                soft_cldice_iterations=crop_iterations,
                 scaled_width=static.source_width,
                 scaled_height=static.source_height,
                 source_crop_size=patch_size,
@@ -748,7 +775,7 @@ def build_epoch_training_crop_records(
             retained.extend(candidates)
             continue
         foreground_records = [
-            record for record in candidates if record.foreground_pixels >= minimum
+            record for record in candidates if record.foreground_pixels > 0 and record.foreground_pixels >= minimum
         ]
         background_pool = [
             record for record in candidates if record.is_background_only
@@ -760,7 +787,7 @@ def build_epoch_training_crop_records(
                     1,
                     int(
                         math.ceil(
-                            len(foreground_records)
+                            len(background_pool)
                             * background_percentage
                             / 100.0
                         )
@@ -809,6 +836,8 @@ class CachedSegmentationPatchDataset(Dataset):
         self.records = records
         self.cache_dir = cache.cache_dir
         self.mask_names = cache.mask_names
+        self.iteration_margin = cache.iteration_margin
+        self.iteration_round_up_to = cache.iteration_round_up_to
         self.transforms = transforms
         self.segmentation_mode = segmentation_mode
         self.mask_threshold = int(mask_threshold)
@@ -927,8 +956,17 @@ class CachedSegmentationPatchDataset(Dataset):
                 )
             )
         elif record.soft_cldice_iterations is not None:
-            sample["soft_cldice_iterations"] = int(
-                record.soft_cldice_iterations
+            # Augmentation/resizing can change thickness and border contact.
+            final_target = mask_tensor.detach().cpu().numpy().reshape(
+                mask_tensor.shape[-2:]
+            )
+            foreground = (
+                final_target == 1
+                if self.segmentation_mode == "multiclass" else final_target > 0
+            )
+            sample["soft_cldice_iterations"] = training_soft_skeleton_iterations(
+                foreground, margin=self.iteration_margin,
+                round_up_to=self.iteration_round_up_to,
             )
         return sample
 

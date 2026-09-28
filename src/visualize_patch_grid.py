@@ -4,6 +4,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from src.utils.io import load_rgb_image
+
 
 # Simple test script: edit these values directly when needed.
 IMAGE_PATH = Path("data/images/job_4_IN183 Agar 48h x500 5.tif")
@@ -24,9 +26,8 @@ def draw_patch_grid(
     grid_width: int = GRID_WIDTH,
     label_patches: bool = LABEL_PATCHES,
 ) -> Path:
-    with Image.open(image_path) as image:
-        rgb_image = image.convert("RGB")
-        width, height = rgb_image.size
+    rgb_image = Image.fromarray(load_rgb_image(image_path))
+    width, height = rgb_image.size
 
     canvas = rgb_image.copy()
     draw = ImageDraw.Draw(canvas)

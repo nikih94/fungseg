@@ -8,23 +8,85 @@ Modular PyTorch pipeline for patch-based semantic segmentation of fungal network
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-python -m src.train --config config.yaml
+python -m src.train --config multiclass-config-segformer.yaml
 ```
 
 HRNet support uses MMSegmentation 1.2.2 with `mmcv-lite`. The adapter selectively loads the upstream HRNet and FCNHead modules because MMSegmentation's eager all-model import otherwise requests compiled `mmcv.ops` extensions used only by unrelated architectures. No compiled MMCV installation is required for this plain HRNet path.
 
-The checked-in `config.yaml` is the primary binary U-Net++/ResNet34 experiment. Other maintained configurations are:
+The checked-in root training configurations are independent multiclass experiments:
 
 - `multiclass-config.yaml`: three classes—background, loci, and inoculum—with U-Net++/ResNet50.
-- `multiclass-config-HRNet.yaml`: the same multiclass experiment settings with an ImageNet-pretrained HRNetV2-W32 backbone and plain FCN segmentation head.
-- `multiclass-config-deeplabV3+.yaml`: the same multiclass experiment settings with DeepLabV3+/ResNet50 and ImageNet encoder weights.
-- `multiclass-config-segformer.yaml`: the same multiclass experiment settings with a SegFormer MiT-B3 model and optional full-resolution refinement enabled.
-- `multiclass-config-1080.yaml`: the related 1080-oriented multiclass U-Net++/ResNet50 experiment.
-- `multiclass-segformer-mit-b1-refinement-config.yaml`: multiclass SegFormer MiT-B1 with shallow full-resolution refinement for fine spatial detail.
-- `multiclass-segformer-mit-b2-refinement-config.yaml`: the otherwise identical refinement experiment using the larger MiT-B2 encoder.
-- `multiclass-segformer-config.yaml`: the multiclass SegFormer MiT-B5 experiment with independently tunable patching, loss, and optimization settings.
-- `multiclass-segformer-mit-b3-geometry-config.yaml`: obsolete geometry-weighting experiment retained temporarily for compatibility; do not use it for new runs.
-- `config_segformer_mit_b3.yaml`: binary SegFormer MiT-B3 experiment.
+- `multiclass-config-HRNet.yaml`: multiclass segmentation with an ImageNet-pretrained HRNetV2-W32 backbone and plain FCN segmentation head.
+- `multiclass-config-deeplabV3+.yaml`: multiclass segmentation with DeepLabV3+/ResNet50 and ImageNet encoder weights.
+- `multiclass-config-segformer.yaml`: multiclass segmentation with a SegFormer MiT-B3 model and optional full-resolution refinement support.
+
+The active multiclass SegFormer workflow has an [audit report](bug_reportv2.md) covering training, evaluation, and the root model variants.
+The [expanded Astra audit](bug_reportv2astra.md) also covers leave-one-out and TracIn analysis, with confirmed reproductions and baseline test limitations.
+
+## Sequential experiment queues
+
+Put training `.yaml` or `.yml` files in `experiments/<group>/`. Only files directly in that folder are selected, in filename order; use prefixes such as `01_`, `02_` to choose the order. All relative data paths are resolved from the repository root, even though the configs live in subfolders.
+
+```bash
+# Check every config and its dataset before leaving
+venv/bin/python -m src.run_experiments vacation --validate-only
+
+# Validate again, then train sequentially
+venv/bin/python -m src.run_experiments experiments/vacation
+
+# Optional per-config deadline; no time limit by default
+venv/bin/python -m src.run_experiments vacation --timeout-hours 12
+```
+
+Preflight uses the same config normalization, data discovery, split construction, FIVES checks, and Soft-clDice iteration metadata checks as training. It reports errors and warnings for every config; any failure prevents all training. It does not load models, download pretrained weights, build training caches, or execute training steps. Model, dependency, GPU-memory, and later execution errors can therefore still occur. Execution uses snapshots taken during that launch's preflight; editing the source YAML afterwards does not change queued jobs.
+
+Each config runs in a fresh Python process. Runtime failures and timeouts are recorded and the next config starts after process-group cleanup. Ctrl+C or SIGTERM stops the queue and active workers instead. POSIX process groups and file locks are required (Linux is supported). One runner at a time may operate on a group.
+
+Results are stored as:
+
+```text
+runs/<group>/
+├── queue_state.json
+├── batches/<launch-id>/
+│   ├── configs/                 # original YAML snapshots
+│   ├── preflight.json           # per-config errors and warnings
+│   └── summary.json             # training statuses, durations, exit codes, run paths
+└── <config-stem>_<timestamp>_<unique-id>/
+    ├── console.log              # complete subprocess stdout/stderr
+    ├── config.yaml              # effective saved training config
+    ├── outputs/<project>/       # auxiliary summary, isolated per attempt
+    └── ...                     # normal fold/checkpoint/evaluation artifacts
+```
+
+During execution, stdout/stderr is written to the live log path printed by the runner under `batches/<launch-id>/`; follow it with `tail -f`. After that config finishes, its log moves to its run's `console.log`. Validation-only and failed-preflight launches write snapshots and `preflight.json` without creating training runs. The runner overrides `paths.runs_dir` and `paths.outputs_dir` for batch jobs without editing source configs.
+
+Launching the same group again skips a config only when its filename and normalized effective-config hash match a recorded success whose run folder and `cv_summary.json` still exist. Comments, formatting, and overridden output paths do not affect this hash. Failed, timed-out, interrupted, changed, or missing-result jobs start fresh and retain their previous attempts. `--force` reruns successes too; use it after code or dataset changes because those are not hashed. Automatic fold-level resume is not part of the queue; the existing manual `src.train --resume-run` workflow remains available.
+
+For an unattended launch that survives terminal closure, from the repository root:
+
+```bash
+mkdir -p runs/vacation
+nohup venv/bin/python -u -m src.run_experiments vacation \
+  > runs/vacation/launcher.log 2>&1 < /dev/null &
+```
+
+The machine must remain powered on and awake. A reboot or forcibly killed launcher requires a new launch; after a forced kill, check for surviving training processes before restarting. Exit codes are `0` for success/skips, `1` for job failures/timeouts, `2` for preflight/invocation/orchestration errors, and `130` for interruption. Low-level failures such as an unwritable state/log destination stop orchestration rather than launch untracked jobs.
+
+Training also accepts `--run-dir <new-directory>` to assign an exact, not-yet-existing run directory and place auxiliary outputs inside it. It cannot be combined with `--resume-run`. Without this option, standalone training keeps its existing output layout.
+
+## Comparing experiment results
+
+Generate a comparison from existing results without running inference:
+
+```bash
+venv/bin/python -m src.analysis.compare_experiments runs/background_patch_sweep
+```
+
+The default output is `<group>/comparison/`: `loss_curves.png` overlays train/validation loss for all experiments; `loci_scores.png` and `inoculum_scores.png` show test Dice, precision, and recall; `cldice.png` shows topology scores; and `per_image_heatmap.png` compares individual images. Score figures show fold-mean diamonds and faint image points on 0–1 scales. `summary.csv` provides exact scores, checkpoint epochs, image/fold counts, and recorded training/validation durations; `report.json` records provenance and warnings. Binary groups produce only their target's score figure and the corresponding binary heatmap.
+
+Each run uses its saved configuration's primary checkpoint. Override with `--checkpoint best_val_loss.pt`, or select a destination with `--output-dir <path>`. Only completed immediate-child runs with usable evaluation artifacts contribute; repeated attempts remain separate. Missing evaluations are warned about and skipped. Mixed segmentation modes or binary targets must be compared separately. Mismatched test-image membership is warned about; means retain each run's evaluated images and missing heatmap cells are gray. Multiple folds contribute equally to summary scores, while image points average that image's available folds. Loss curves average available folds per epoch, retaining missing intervals. Loss magnitudes reflect each experiment's own loss definition and patch mix.
+
+`src.run_experiments` automatically refreshes the report after each successful run and at queue end, including launches that skip completed runs. Plot failures warn without stopping the queue or changing training status. Validation-only launches do not generate reports. An already-running launcher must be restarted on a later launch to load this integration; existing results can be plotted manually now.
 
 ## Data
 
@@ -69,10 +131,32 @@ The split CSV must contain `filename,split` columns. It may include forward-look
 
 Optional FIVES retinal-vessel data can be added to training with `data.use_fives: true`. FIVES files are matched by stem between `data/FIVES/Original/` and `data/FIVES/Ground truth/`; incomplete or dimension-mismatched data fails fast. FIVES never enters fungal source splits, validation, testing, inference, or qualitative evaluation. In multiclass training, vessel pixels are loci class `1` and all other pixels are background class `0`.
 
+## Dataset pixel and patch statistics
+
+Inspect multiclass mask balance without a checkpoint or training run:
+
+```bash
+venv/bin/python -m src.analysis.dataset_statistics \
+  --config multiclass-config-segformer.yaml \
+  --split-csv data/image_splits.csv
+```
+
+`--split-csv` defaults to the config's `split.csv_path`, falling back to `data/image_splits.csv`. Original CSV membership is used even for `csv_kfold`; FIVES is excluded. Standard discovery warnings and split validation apply, including requiring usable images in all three splits. Relative paths resolve from the working directory.
+
+The command writes `whole_images.csv`, `all_patches.csv`, and `foreground_plus_background.csv` under `outputs/<project>/dataset_statistics/`; use `--output-dir` to choose another directory. Rerunning replaces these three reports. Each contains image rows, train/validation/test subtotal rows, and an overall row, distinguished by `row_type` and `split`.
+
+`raw_*_pixels` columns partition the original thresholded masks into `background_only`, `inoculum_only`, `loci_only`, and `loci_and_inoculum` (same-pixel overlap). Separate `effective_*_pixels` columns count background, loci, and inoculum after configured join merging and inoculum precedence. Patch types use effective classes: a `loci_and_inoculum` patch contains both foreground classes, possibly at different pixels. All foreground patch types may also contain background.
+
+Patch reports use the configured patch size with a non-overlapping grid, including partial edge patches and excluding padding. Therefore whole-image and all-patch reports have identical pixel counts. The filtered report retains positive-foreground patches meeting `min_foreground_pixels`, plus a per-image background quota from `patching.train.background_only.percentage_of_background`. The quota uses the background-only candidate count and is rounded up, at least one when background candidates exist, and capped by availability. Nonempty patches below the minimum are discarded. Sampling uses `train.seed`, source filename, and fixed epoch 1.
+
+This comparison applies filtering and background retention to all three splits, regardless of training enable flags. It ignores configured stride, overlap, random offsets, scaled context, and augmentation; it does not reproduce actual randomized training or validation/test sampling. See [PATCHING_DESCRIPTION.md](PATCHING_DESCRIPTION.md#dataset-statistics-patching).
+
+Patch CSVs include candidate/retained counts, discarded low-foreground/background counts, and patch-type counts. `image_count` counts discovered images; `contributing_image_count` counts images with retained pixels. Columns ending in `_pixels_percent` divide by `counted_pixels`; `_patches_percent` divide by `retained_patches`. Percentages range from 0 to 100, use summed counts for subtotals, and are blank for zero denominators. Resolved thresholds, patch size, background percentage, seed, join policy, and split CSV path accompany the rows.
+
 ## Training and splits
 
 ```bash
-python -m src.train --config config.yaml
+python -m src.train --config multiclass-config-segformer.yaml
 python -m src.train --config multiclass-config.yaml
 python -m src.train --config multiclass-config-HRNet.yaml
 python -m src.train --config 'multiclass-config-deeplabV3+.yaml'
@@ -105,17 +189,19 @@ Training:
 
 `train.seed` makes patch plans and Albumentations reproducible, with a stable fold-specific seed so an unfinished fold can restart without replaying earlier folds. Each DataLoader worker receives a distinct deterministic augmentation stream. `data.num_workers`, `persistent_workers`, and `prefetch_factor` apply to one training DataLoader worker pool even when tqdm is enabled. With `data.train_patch_cache.enabled: true` (the default), the run decodes the union of fungal sources used for training across all folds once and writes unaugmented uint8 RGB and mask regions to a temporary run-level NumPy memmap. Each static region has side length `patch_size + overlap` (768 for a 512 patch and 256 overlap). Every epoch selects an independent deterministic `patch_size x patch_size` crop inside each interior region, while leading and trailing edge anchors remain fixed. Workers read only those final crops before augmentation, normalization, geometry weighting, and iteration metadata. The cache is deleted after training; FIVES remains on its direct path. With `validation.full_image.patch_cache.enabled: true`, each fold separately caches its selected deterministic validation grid as model-sized uint8 RGB/target patches. That cache is reused across epochs and removed when the fold finishes; configurations without the explicit key retain direct full-image loading.
 
-Supported split modes are `csv`, `csv_kfold`, `train_val`, and `kfold`. The default is `csv`. `csv_kfold` keeps the CSV `test` sources fixed and creates seeded grouped folds from the combined CSV `train` and `validation` sources; every pooled source appears in validation exactly once, so fold sizes can differ by one when the pool is not divisible by `cv.n_splits`. Plain `kfold` uses every discovered source in grouped folds and has no held-out test split. `train_val` uses `split.val_source_ids` for a single manual split.
+Supported split modes are `csv`, `csv_kfold`, and `kfold`. The default is `csv`. `csv_kfold` keeps the CSV `test` sources fixed and creates seeded grouped folds from the combined CSV `train` and `validation` sources; every pooled source appears in validation exactly once, so fold sizes can differ by one when the pool is not divisible by `cv.n_splits`. Plain `kfold` uses every discovered source in grouped folds and has no held-out test split. The obsolete `train_val` mode has been removed; use a CSV to assign explicit memberships.
 
 All operational settings are in YAML. Read the selected configuration for its patch geometry, foreground filtering, augmentation probabilities, batch size, training duration, loss weights, optimizer rates, scheduler settings, and enabled post-training workflows. These experiment values are intentionally not duplicated in the documentation.
 
-`data.drop_last: true` discards an incomplete final training batch. The DeepLabV3+ experiment enables it because the ASPP global-pooling branch uses BatchNorm and cannot train on a singleton batch; validation and inference batches are unaffected.
+`data.drop_last: true` discards an incomplete final training batch. The DeepLabV3+ experiments, including `experiments/model_comparison_big/multiclass-config-deeplabV3+.yaml`, enable it because the ASPP global-pooling branch uses BatchNorm and cannot train on a singleton batch; validation and inference batches are unaffected.
 
 Detailed patch behavior is documented in [PATCHING_DESCRIPTION.md](PATCHING_DESCRIPTION.md).
 
 Scaled-context training can enable `patching.train.scaled_context.containment_filter` to remove a smaller scaled crop when a larger retained crop covers at least the configured fraction of its source area. `threshold` controls that fraction, and `preserve_normal_patches: true` protects scale-1 patches so high-resolution supervision is retained. Filtering is per source image and does not affect validation or inference unless separately enabled in their phase settings. `src.patching.explain` reports how many patches this filter removes. Static training caching and training scaled context are mutually exclusive because a fixed `patch_size + overlap` region cannot provide arbitrary source-scale context; configuration loading rejects the combination.
 
-`patching.train.background_only` optionally retains strictly zero-foreground final training crops. Foreground counting and filtering occur after the epoch crop is selected from its static region; foreground elsewhere in the larger region does not qualify the final crop. With `enabled: true`, `percentage_of_foreground` is calculated independently for each image after foreground and containment filtering and rounded up. Every image with an available background candidate retains at least one such patch even when the calculated quota is zero, and the result is capped by availability. Checked-in experiment YAMLs enable the feature but keep their percentage independently tunable; read the selected YAML for its active value. Selection is deterministic for the configured seed and epoch; validation, test evaluation, and inference are unchanged.
+`patching.train.background_only` optionally retains strictly zero-foreground final training crops. Foreground counting and filtering occur after the epoch crop is selected from its static region; foreground elsewhere in the larger region does not qualify the final crop. With `enabled: true`, `percentage_of_background` is calculated independently for each image from its background-only candidate count and rounded up. Every image with an available background candidate retains at least one such patch even when the calculated quota is zero, and the result is capped by availability. Checked-in experiment YAMLs enable the feature but keep their percentage independently tunable; read the selected YAML for its active value. Selection is deterministic for the configured seed and epoch; validation, test evaluation, and inference are unchanged.
+
+The background quota is `min(B, max(1, ceil(B * percentage_of_background / 100)))`, where `B` is the image's background-only candidate count; it is zero when there are no candidates. Thus 10% of four background candidates selects one. The old `percentage_of_foreground` key must be renamed, with the percentage chosen for this new denominator. Dataset-statistics CSV metadata now uses `background_percentage_of_background`. The binary target-specific patch explainer reports the configured percentage and total/per-source available and selected background counts.
 
 Models that expose an encoder can configure separate `optimizer.encoder_lr` and `optimizer.decoder_lr` values to fine-tune the pretrained encoder independently from the decoder and segmentation head. Maintained multiclass experiments use this setup. A mapping-valued `scheduler.min_lr` supplies matching `encoder` and `decoder` floors. The decoder group includes every trainable non-encoder component, such as shallow refinement branches and the segmentation head; exact rates, floors, and scheduler parameters belong in the selected YAML. Other configs can continue using scalar `optimizer.lr` and `scheduler.min_lr`.
 
@@ -125,15 +211,31 @@ Training uses stitched full-image validation only. `validation.start_epoch` sets
 
 `validation.full_image` reconstructs each selected source with a fixed stride of `patching.patch_size // 2` and runs image patches in groups of `batch_size`. Every overlap patch is inferred exactly once and all probabilities are stitched. `val_loss` reuses logits from that same forward pass but selects only the strict disjoint starts `0, patch_size, 2 * patch_size, ...` on each axis while a full patch fits; a source no larger than one patch contributes one padded loss patch. Final right/bottom edge patches that overlap the disjoint grid remain part of stitching but not loss. No foreground threshold or `min_foreground_pixels` filter is applied, so background-only disjoint patches remain in `val_loss`. Loss aggregation is weighted by the number of selected loss patches in each inference batch. `validation.full_image.loss.patch_selection` records this `non_overlapping` policy. `selection: smallest_area` with positive `max_images` selects a deterministic area-sorted source subset (ties use source ID); `selection: all` uses every validation source. When the patch cache is enabled, all selected RGB grid patches are cached, but target patches and adaptive loss metadata are stored only for the disjoint loss subset. Training requires `enabled: true` and `interval_epochs: 1` so checkpoint and scheduler monitors are available on every validation epoch.
 
-Validation reports stitched Dice, IoU, and fast Zhang hard-clDice alongside diagnostic `val_loss`. The immutable target skeleton is cached per source for the fold, while each stitched prediction is skeletonized once per validation epoch and reused by every hard-clDice-based monitor. For multiclass validation, `val_dice_per_image` is the arithmetic mean of stitched loci and inoculum Dice. Named formulas under `validation.full_image.composite_metrics` expose each metric and its weights; checkpoint and scheduler `monitor` fields reference the resulting `val_<name>`. When `validation.full_image.soft_cldice_foreground_only: true`, every disjoint patch still enters CE and Dice, while differentiable soft-clDice runs only for samples whose target contains loci/class 1 (or positive target pixels in binary mode). Training soft-clDice is unmasked.
+Validation reports stitched Dice, IoU, and fast Zhang hard-clDice alongside patch-based `val_loss`. The immutable target skeleton is cached per source for the fold, while each stitched prediction is skeletonized once per validation epoch and reused by every hard-clDice-based monitor. For multiclass validation, `val_dice_per_image` is the arithmetic mean of stitched loci and inoculum Dice. Named formulas under `validation.full_image.composite_metrics` expose each metric and its weights; checkpoint and scheduler `monitor` fields reference the resulting `val_<name>`. Adaptive multiclass training and validation use the same loss object, patch-type weights, and per-sample reduction: CE and focal apply where their configured weights are nonzero, class Dice applies where that target class is present, and loci soft-clDice applies to loci-bearing targets. Zero-weight terms are skipped before computation. The validation foreground-only soft-clDice mask therefore does not change this adaptive formula. Patch sampling, augmentation, model train/eval mode, and cached iteration counts can differ between phases, so the reported values need not match.
 
-Checkpoint creation is controlled by `checkpointing.selections`: each named entry has `enabled`, `filename`, `monitor`, and `mode`, and `checkpointing.primary` identifies the selection used for fold-level summaries and interval-best files. `multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` use one `val_balanced` selection for both checkpointing and `ReduceLROnPlateau`; it writes `best_balanced.pt` using `0.5 * Dice_loci + 0.3 * Dice_inoculum + 0.2 * hard-clDice_loci`, and writes the final epoch to `last.pt`. Other experiment YAMLs retain their own selections. `checkpointing.save_last` and `checkpointing.interval` replace their legacy `train.*` counterparts, which remain load-compatible. Multiclass loss-component logging reuses tensors from the actual loss calculation. The adaptive patch loss additionally reports its weighted CE, loci Dice, inoculum Dice, and loci soft-clDice contributions plus the fraction of each target patch type; the four weighted contributions sum to the reported loss. `train.compute_hard_cldice_metrics: false` disables expensive per-training-batch CPU skeleton diagnostics without disabling validation hard-clDice. Checked-in `ReduceLROnPlateau` schedulers use their experiment-specific configured validation monitor, use an absolute improvement threshold of `0.001`, and remain idle before `validation.start_epoch`. No validation-selected checkpoint exists until the first validation pass completes.
+Top-level `early_stopping` independently controls when each fold finishes:
+
+```yaml
+early_stopping:
+  enabled: true
+  monitor: balanced
+  mode: max
+  patience: 8
+  min_delta: 0.001
+  start_epoch: 8
+```
+
+`monitor: balanced` resolves to the full-image validation metric `val_balanced`; an explicit `val_` name is also accepted. `mode` supports `max` and `min`. Epochs are numbered from 1. The first validation observation at or after `start_epoch` establishes the baseline; earlier scores do not count. Each subsequent validation epoch must improve the tracked best by strictly more than `min_delta` to reset patience. After `patience` consecutive observations without such an improvement, the fold finishes normally, including test evaluation and continuation to the next fold. Epochs without validation do not count. With the example above and validation every epoch, the earliest stop is epoch 16. The scheduler continues using its own monitor, and checkpointing saves any strictly better balanced score even if its improvement is smaller than `min_delta`. The final epoch's metrics and configured checkpoints are saved before stopping. Fold `metrics.json` records the early-stopping baseline, best epoch, counter, and stopping epoch. Configs without this section default to disabled; unfinished folds resumed from epoch 1 also restart early-stopping state.
+
+Checkpoint creation is controlled by `checkpointing.selections`: each named entry has `enabled`, `filename`, `monitor`, and `mode`, and `checkpointing.primary` identifies the selection used for fold-level summaries and interval-best files. The root multiclass configs use `val_loss` with mode `min` for `ReduceLROnPlateau`, while their primary checkpoint is `best_balanced.pt`, selected by maximum `val_balanced` from stitched full-image validation. Balanced combines the configured loci Dice, inoculum Dice, and loci hard-clDice weights without cross-entropy. Read each YAML for enabled last, interval, and explicit-epoch checkpoints. Other experiment YAMLs retain their own selections. `checkpointing.save_last` and `checkpointing.interval` replace their legacy `train.*` counterparts, which remain load-compatible. Multiclass loss-component logging reuses tensors from the actual loss calculation. The adaptive patch loss reports raw CE, focal, and loci Tversky, their weighted contributions, weighted loci Dice, weighted inoculum Dice, and weighted loci soft-clDice, plus the fraction of each target patch type in detailed run metrics. Only the six weighted contributions sum to the reported loss. `train.compute_hard_cldice_metrics: false` disables expensive per-training-batch CPU skeleton diagnostics without disabling validation hard-clDice. Checked-in `ReduceLROnPlateau` schedulers use their experiment-specific configured validation monitor, use an absolute improvement threshold of `0.001`, and remain idle before `validation.start_epoch`. No validation-selected checkpoint exists until the first validation pass completes.
 
 CSV test evaluation is stitched with a fixed 50% overlap: its stride is always `patching.patch_size // 2`, regardless of the configured `patching.stride` or `patching.overlap`. Validation uses the same fixed geometry; training, ordinary inference, and recursive inference retain their configured stride.
 
 ### Soft-clDice iteration analysis
 
-With static caching and a Soft-clDice loss, `loss.static_patch_iterations.enabled: true` computes the exact required count once from each cached loss target. Training uses the larger static region, making its value a conservative bound for every random epoch crop. Cached validation computes it only for each strict disjoint loss patch; overlap-only patches require no target metadata. For multiclass targets both paths use effective loci after optional join merging and inoculum precedence. `margin_iterations` is added and the result is rounded upward to `round_up_to`; empty targets receive the rounded margin. A configured `iterations_csv` remains the per-source override, and `loss.iterations` remains the fallback when adaptive metadata is unavailable.
+With static caching and a Soft-clDice loss, `loss.static_patch_iterations.enabled: true` computes target iteration bounds using only background inside the mask, matching the unchanged production erosion boundary. Training recomputes the count for each selected crop and again from its final target after augmentation/resizing. Static-region counts remain diagnostics, not bounds on crops. Cached validation computes counts for strict disjoint loss patches and recomputes them if validation resizes the target; overlap-only patches need no loss metadata. Multiclass paths use effective loci after optional join merging and inoculum precedence. `margin_iterations` is added and the result rounded upward to `round_up_to`. Empty and entirely foreground targets require zero additional target erosions and receive the rounded margin: the unchanged skeletonizer produces an empty skeleton for an entirely foreground mask. This is a crisp-target bound, not a guarantee that a soft prediction has converged. A configured `iterations_csv` retains precedence; `loss.iterations` remains the fallback when automatic metadata is unavailable.
+
+AST-02 correction: old CSV counts should be regenerated if they are intended to use the corrected border calculation. Even regenerated full-image CSV values are explicit overrides, not guarantees for cropped or augmented targets. Use automatic final-target counts for that behavior. Existing checkpoints and datasets are not rewritten. TracIn uses the corrected per-patch bound and versions its completion signature; use a fresh analysis directory or `--force` on the whole run to recompute older influence results.
 
 The existing CSV workflow remains available as an explicit per-image override. To build it, first build the exact crisp-mask table from
 all top-level loci masks:
@@ -167,7 +269,7 @@ The exact count is the last useful four-neighbour erosion for the crisp
 full-resolution ground truth; margining and bucketing remain separate from
 mask scanning so they can be changed cheaply.
 
-A configured table overrides automatic static-region values:
+A configured table overrides automatic final-target values:
 
 ```yaml
 loss:
@@ -179,7 +281,7 @@ When `iterations_csv` is set, training requires a valid row for every
 discovered fungal target/loci mask and propagates its `training_iterations`
 to all patches from that source. Within a mixed batch, samples are grouped by
 iteration count and skeletonized separately, so only the corresponding groups
-pay for high counts. The fixed `loss.iterations` remains the fallback for optional FIVES patches, cache-disabled training, or disabled automatic calculation. With static caching enabled, leave `iterations_csv: null` to use automatic static-region counts. These CSVs are dataset-derived local metadata and should follow the
+pay for high counts. The fixed `loss.iterations` remains the fallback for optional FIVES patches, cache-disabled training, or disabled automatic calculation. With static caching enabled, leave `iterations_csv: null` to use automatic final-target counts. These CSVs are dataset-derived local metadata and should follow the
 same privacy/versioning policy as the masks from which they were computed.
 
 For a more detailed convergence, timing, and visual analysis:
@@ -235,10 +337,11 @@ finished changing. If it exceeds 150, the sweep measures convergence toward 150
 rather than a fully converged skeleton.
 
 The exact bound describes the uncropped full masks. Training operates on
-configured patches (and may rescale or augment them), so patch boundaries can
-lower the effective radius while prediction errors may increase it. The
-two-stage CSV pipeline therefore keeps the exact conservative source value and
-the prediction-error margin auditable.
+configured patches (and may rescale or augment them), so removing background
+outside a crop can increase its required count. Full-image CSV values therefore
+are not conservative bounds for every crop. Automatic cached training recomputes
+from the actual transformed target; the CSV pipeline retains explicit source
+counts and margins for users choosing that override.
 
 `per_image_iterations.csv` identifies outlier masks, new skeleton pixels at
 each tested step, residual eroded foreground, measured kernel time, and Dice
@@ -310,30 +413,95 @@ CPU/GPU skeletons, and skeleton-overlap comparisons.
 To inspect the four FIVES patches for one image without training:
 
 ```bash
-python -m src.visualize_fives_patches --config config.yaml
-python -m src.visualize_fives_patches --config config.yaml --image 60_D.png
+python -m src.visualize_fives_patches --config multiclass-config-segformer.yaml
+python -m src.visualize_fives_patches --config multiclass-config-segformer.yaml --image 60_D.png
 ```
 
 The command writes a numbered source overlay and the four vessel-mask overlays under `outputs/<project>/fives_patch_visualization/`. See [FIVES_REMOVAL.md](FIVES_REMOVAL.md) if this optional training support should later be removed completely.
 
 ## Run outputs
 
-Runs are written to `runs/<project>_<timestamp>/` and include:
+Standalone runs are written to `runs/<project>_<timestamp>/`; experiment queues group runs under `runs/<group>/` as described above. Each training run includes:
 
 - an effective `config.yaml` containing the training date and only settings relevant to the selected pipeline;
 - `split_manifest.csv` and `.json`;
 - `run_state.json`, optional `resume_history.json`, `cv_summary.json`, `fold_metrics.csv`, and `epoch_metrics.csv`; epoch rows include `train_duration_seconds` (epoch patch planning, loader lifecycle, and training) and `validation_duration_seconds` (cached/direct patch inference, stitching, and metrics, excluding cache construction and checkpoint writes);
-- one `fold_<n>/` directory per split, containing the enabled config-specific `checkpointing.selections`, optional `last.pt` and interval-best checkpoints according to `checkpointing.save_last` and `checkpointing.interval`, metric history, `patch_distribution.json` (including FIVES, training-cache, validation-cache, adaptive-iteration, and validation-source diagnostics), TensorBoard logs, and checkpoint manifests; fold metric and manifest CSV/JSON files are refreshed after every completed epoch; and
+- one `fold_<n>/` directory per split, containing the enabled config-specific `checkpointing.selections`, optional `last.pt`, interval-best checkpoints, and immutable `epoch_NNN.pt` files selected by `checkpointing.explicit_epochs`, together with metric history, `patch_distribution.json` (including FIVES, training-cache, validation-cache, adaptive-iteration, and validation-source diagnostics), TensorBoard logs, and checkpoint manifests; fold `metrics.csv`/`metrics.json` are refreshed after every completed epoch and use a concise presentation order: epoch and learning rates; train loss and its terms; validation loss and its terms; `val_balanced` (when configured); stitched Dice/IoU; per-class precision/recall; clDice/join scores; patch fractions; and train/validation durations; and
 - `test-evaluation/` when a CSV-backed test split is evaluated. Checkpoint selections that resolve to the same epoch share one inference under `fold_<n>/epoch_<epoch>/` (or `epoch_<epoch>/` for one fold). Root `checkpoint_comparison.csv` directly compares every fold/checkpoint pair, while `monitor_comparison_summary.csv` reports each monitor’s cross-fold means, population standard deviations, and contributing-fold counts. Per-fold `checkpoint_comparison.csv` files are also written. The existing root `fold_metrics.csv`, `summary.csv`, and `summary.json` remain the cross-fold summary for the configured primary checkpoint.
 - `val-train-set-evaluation/` when train/validation evaluation is run manually; it contains `val_train_set_metrics.csv`, `summary.json`, and split-specific overlays under `overlays/train/` and `overlays/validation/`.
 
-Binary and multiclass runs use different metric fields. Binary metrics include Dice, IoU, precision, recall, clDice, and foreground fraction. Multiclass training/validation metrics include per-class scores, foreground-macro Dice/IoU, and mask-overlap diagnostics. Epoch full-image validation and explicit evaluation workflows use CPU Zhang hard-clDice; training batches do not. When join masks are enabled for training, full-image validation, test evaluation, train/validation evaluation, and qualitative crop evaluation also report `dice_join`, `iou_join`, and `join_pixels` for loci recovery inside effective join regions. Test evaluation also reports these fields when only `join_masks.evaluation_enabled` is true. Images with no join mask or no effective join pixels receive blank (`null` in JSON) join scores and are excluded from join-score means. Training patch-level metrics and loss-component diagnostics are weighted by patch count, so a smaller final batch cannot bias the epoch result. Precision and recall score a one-sided empty prediction/target as `0.0` and a two-sided empty pair as `1.0`. A foreground class absent from both prediction and target is excluded from that sample’s multiclass macro; a sample with no predicted or target foreground receives a perfect macro score. Differential-learning-rate runs additionally record `encoder_lr` and `decoder_lr`; `lr` remains a compatibility alias for `decoder_lr`.
+Binary and multiclass runs use different metric fields. Binary metrics include Dice, IoU, precision, recall, clDice, and foreground fraction. Multiclass stitched validation includes Dice, IoU, precision, and recall separately for loci and inoculum, foreground-macro Dice/IoU, and loci clDice. Adaptive-loss diagnostics include raw CE/focal plus the weighted CE, focal, loci Dice, inoculum Dice, and loci soft-clDice contributions for both train and validation; the weighted contributions sum to the reported loss. Patch-type fractions and train/validation durations are retained in the concise fold files; lower-level patch scores and counts remain available in run-level `epoch_metrics.csv`, TensorBoard, and checkpoints. Epoch full-image validation and explicit evaluation workflows use CPU Zhang hard-clDice; training batches do not. When join masks are enabled for training, full-image validation, test evaluation, train/validation evaluation, and qualitative crop evaluation also report `dice_join`, `iou_join`, and `join_pixels` for loci recovery inside effective join regions. Test evaluation also reports these fields when only `join_masks.evaluation_enabled` is true. Images with no join mask or no effective join pixels receive blank (`null` in JSON) join scores and are excluded from join-score means. Training patch-level metrics and loss-component diagnostics are weighted by patch count, so a smaller final batch cannot bias the epoch result. Precision and recall score a one-sided empty prediction/target as `0.0` and a two-sided empty pair as `1.0`. A foreground class absent from both prediction and target is excluded from that sample’s multiclass macro; a sample with no predicted or target foreground receives a perfect macro score. Differential-learning-rate runs additionally record `encoder_lr` and `decoder_lr`; `lr` remains a compatibility alias for `decoder_lr`.
+
+Every newly written checkpoint includes `learning_rate_metadata` with named optimizer-group rates both for the completed epoch and after the scheduler step. `learning_rate_metadata.tracin_learning_rates.values_by_group` preserves every group at the configured timing, while `checkpointing.tracin_learning_rate.group_name` selects the default scalar returned by `make_tracin_checkpoint_load_func()`; the maintained multiclass experiments default to the decoder-group rate used for the saved epoch's updates. TracIn `checkpoints.learning_rate_group: auto` uses the saved rate of each selected layer’s optimizer group in a shared gradient computation. `checkpointing.explicit_epochs.enabled` independently controls immutable scheduled checkpoints, and `checkpointing.explicit_epochs.epochs` lists their positive epoch numbers. Listed epochs beyond `train.epochs` remain configured but are not saved. Check the selected YAML to see whether explicit checkpoints are enabled. TracIn requires the requested checkpoint files to exist; for a best-checkpoint-only analysis, set `checkpoints.epochs: []` and choose an enabled saved selection.
 
 Fold-level and aggregate validation fields describe one consistent best checkpoint epoch. `cv_summary.json` records `segmentation_mode` and named `mask_dirs`; binary runs additionally record their target and single `mask_dir`, while multiclass runs leave those single-target fields null.
 
+## Post-training TracIn analysis
+
+The initial TracIn workflow supports completed multiclass runs using `multiclass_adaptive_patch_ce_dice_loci_cldice`, including the explicit checkpoints produced by `multiclass-config-segformer.yaml`. Install the runtime dependencies, then analyze either every fold in a run or one fold:
+
+```bash
+python -m src.analysis.tracin \
+  --config tracin-config.yaml \
+  --run-dir runs/fungi_multiclass_segmentation_<timestamp>
+
+python -m src.analysis.tracin \
+  --config tracin-config.yaml \
+  --run-dir runs/fungi_multiclass_segmentation_<timestamp>/fold_0
+```
+
+For separate trajectories ending at each monitor's best epoch, run:
+
+```bash
+python -m src.analysis.tracin --config tracin-config.yaml --run-dir runs/<run> --checkpoint-selection balanced
+python -m src.analysis.tracin --config tracin-config.yaml --run-dir runs/<run> --checkpoint-selection val_loss
+```
+
+`--checkpoint-selection` overrides `checkpoints.selection` in the analysis YAML. With a selection, each fold accumulates the requested explicit epoch checkpoints up to its own best epoch and includes the selected best checkpoint itself, once, even when that epoch is outside the explicit schedule. Missing requested checkpoints after the best epoch are irrelevant; missing earlier checkpoints still fail when `require_all_configured` is true. The default output directories are `<run>/tracin-analysis-balanced/` and `<run>/tracin-analysis-val_loss/`. A custom `output.directory` must be separate for each selection. With `selection: null`, the original complete explicit-epoch analysis and `<run>/tracin-analysis/` output remain available. Both analyses measure gradient alignment with the training loss; the balanced monitor selects the trajectory endpoint rather than replacing the differentiable loss.
+
+The analysis reads the saved run config and split manifest. Original images and masks must remain available at the paths stored in that config. It creates one seeded patch manifest for the union of train/validation images across all saved folds, even when only one fold is analyzed. TracIn patches use the trained model's patch size and strict non-overlapping starts; residual edge strips are omitted, while images no larger than a patch produce one padded patch. Up to 24 unique patches per image are sampled using the category quotas in `tracin-config.yaml`. A source with fewer spatial candidates contributes all of them. Category shortages are filled in the configured priority order.
+
+TracIn uses Captum batched sample-wise gradients with the model in evaluation mode. The analysis batch size applies to both training and validation patches. Gradients are computed once per batch and checkpoint for all selected layers together. Validation gradients for only the current checkpoint are retained on CPU, and score calculations use batch blocks. Selecting more parameters increases CPU gradient storage and backward-pass memory; reduce `batch_size` if needed. Per-layer score matrices also consume CPU memory.
+
+Discover exact module names and eligible registration order without loading dataset images, checkpoint tensors, or pretrained weights:
+
+```bash
+python -m src.analysis.tracin --config tracin-config.yaml --run-dir runs/YOUR_RUN --list-layers
+```
+
+The listing includes module type, parameter count, scope, optimizer group, and unsupported-layer reasons. The `layers` block in `tracin-config.yaml` now has ready-to-copy examples for the final head, the last N layers across the model, encoder-only layers, decoder-only layers, and exact names. Uncomment one block at a time. For example, choose the final N eligible layers in model registration order (not forward execution order):
+
+```yaml
+layers:
+  mode: last_n
+  scope: all
+  count: 3
+```
+
+Scopes are `all`, `encoder`, `decoder`, and `head`. Decoder includes non-encoder refinement layers but excludes the final segmentation head. The default is `scope: head`, `count: 1`. Alternatively, use `layers: {mode: names, names: [MODULE_NAME_1, MODULE_NAME_2]}` with exact names from the listing. Legacy `layers: auto` selects the final head layer, and legacy name lists are still accepted. Each layer includes its weight and bias. Only ordinary `Conv2d` and `Linear` modules are eligible; grouped/depthwise convolutions, string padding, nonzero padding modes, frozen parameters, and other module types are rejected. Last-N selection skips unsupported modules; explicit selection fails with a reason. Counts exceeding available layers, duplicate names, and shared parameters are rejected.
+
+`checkpoints.learning_rate_group: auto` weights each layer’s gradient dot product by the saved learning rate of its optimizer group for that epoch (encoder, decoder, or default for a single-group optimizer). An explicit `decoder`, `encoder`, or `default` applies that one saved group rate to every selected layer; `decoder` reproduces legacy weighting. Required missing rates fail rather than falling back. AdamW moments are not reconstructed. The primary influence score is the sum over all selected parameters and checkpoints, without layer averaging or normalization.
+
+`output.write_layer_scores: true` additionally writes the same diagnostic tables under `fold_<n>/layers/<module-name>/` and cross-fold `layers/<module-name>/image_influence_summary.csv`. Diagnostics reuse the same gradients and add no backward passes. `write_patch_pair_scores` controls both combined and per-layer patch-pair CSVs. Each fold’s `layers.csv` and summary record the resolved selection, parameter counts, and group mapping; `checkpoint_selection.csv` records rates by checkpoint and group. Image means add across layers; cross-fold standard deviations generally do not.
+
+The adaptive loss wrapper declares mean reduction; each patch’s loss is computed independently before averaging. The explicit `loss` block in `tracin-config.yaml` must match the saved training loss settings. Deterministic preprocessing and patch-local Soft-clDice iteration counts are retained. The checked-in analysis loss settings match `multiclass-config-segformer.yaml`.
+
+Run the lightweight CPU equivalence check after changing Captum, PyTorch, the adaptive loss, or the analysis batching code:
+
+```bash
+python -m src.analysis.verify_tracin_batching \
+  --config tracin-config.yaml \
+  --batch-size 4
+```
+
+It compares a mixed four-category batch against four batch-size-1 loss calls, then compares the complete influence matrix from batch-size-1 standard gradients with batched sample-wise gradients over two tiny checkpoints. It exits nonzero if either comparison exceeds tolerance. During real analysis, the CLI prints the validation-patch batch count and the training-batch count represented by the influence progress bar; every training-batch step accumulates all selected checkpoint contributions.
+
+Results are written under `<run>/tracin-analysis/` by default. The root contains the resolved analysis config, provenance, sampling summary, shared patch manifest, optional uint8 memmap cache, and `image_influence_summary.csv`. Each fold contains checkpoint selection, patch influence, image-pair influence, image influence, and optionally the complete validation-patch-by-training-patch score CSV. A completed fold is reused only when its analysis signature matches. Different layers, weighting, sampling, loss, or output settings require a separate `output.directory` or `--force`. Changing settings with existing folds requires forcing the whole run to prevent mixed cross-fold summaries. Older outputs without a signature must also be recomputed. Image scores average patch-pair scores within each validation image and then weight validation images and contributing folds equally. Positive scores mean gradient alignment with the sampled validation loss and negative scores mean opposition; they are not causal retraining effects.
+
+
 ## Test evaluation
 
-When test evaluation is enabled for a CSV-backed split, training evaluates every available validation-monitor checkpoint selection on held-out CSV test sources. `test_evaluation.include_last_checkpoint: true` additionally evaluates `last.pt` and requires `checkpointing.save_last: true`; `multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` enable this option. Selections from the same fold and epoch share one inference and state-oriented artifact directory, so a final checkpoint matching a best checkpoint's epoch does not repeat inference. Comparison CSVs retain one row per checkpoint mapping and add `evaluation_id`, `canonical_evaluated_checkpoint`, `shared_evaluation`, and `matching_checkpoint_names`; distinct selected epochs are still evaluated separately. The run-level test fields and cross-fold `fold_metrics.csv`/`summary.csv`/`summary.json` describe the configured primary checkpoint (for example, `multiclass-config.yaml` uses `best_balanced.pt`). To evaluate a checkpoint later:
+When test evaluation is enabled for a CSV-backed split, training evaluates every available validation-monitor checkpoint selection on held-out CSV test sources. `test_evaluation.include_last_checkpoint: true` additionally evaluates `last.pt` and requires `checkpointing.save_last: true`; Check the experiment YAML for this option; `multiclass-config-segformer.yaml` disables it. Selections from the same fold and epoch share one inference and state-oriented artifact directory, so a final checkpoint matching a best checkpoint's epoch does not repeat inference. Comparison CSVs retain one row per checkpoint mapping and add `evaluation_id`, `canonical_evaluated_checkpoint`, `shared_evaluation`, and `matching_checkpoint_names`; distinct selected epochs are still evaluated separately. The run-level test fields and cross-fold `fold_metrics.csv`/`summary.csv`/`summary.json` describe the configured primary checkpoint (for example, `multiclass-config.yaml` uses `best_balanced.pt`). To evaluate a checkpoint later:
 
 ```bash
 python -m src.inference.test_evaluation \
@@ -341,6 +509,10 @@ python -m src.inference.test_evaluation \
 ```
 
 The command loads the run's saved config by default. Use `--config` for a checkpoint without a neighboring run config and `--output` to choose another output directory.
+
+All test metrics are computed on the complete stitched image after thresholding (binary) or argmax (multiclass). `test_metrics.csv` contains one row per source image plus an equally weighted image-mean row; `summary.json` exposes the corresponding `mean_*` fields. Binary reports include `precision`, `recall`, and explicit `f1`. Multiclass reports include `precision_loci`, `recall_loci`, `f1_loci`, the corresponding `_inoculum` fields, and `precision_macro_foreground`, `recall_macro_foreground`, and `f1_macro_foreground`. Foreground macros average class scores within each image, excluding classes absent from both prediction and target; an entirely foreground-empty prediction/target pair scores one. Wrong-class foreground predictions count against the affected classes. Macro F1 averages class F1 values, rather than taking the harmonic mean of macro precision and recall. These are image means, not pooled pixel counts across the dataset.
+
+F1 uses `2 TP / (2 TP + FP + FN)` with zero for one-sided empty masks and one for two-sided empty masks. It is mathematically equivalent to hard-mask Dice, apart from the existing Dice implementation's small additive smoothing. Binary threshold CSVs and `f1_by_threshold.png` also report F1; `multiclass_metrics.png` includes the foreground-macro precision, recall, and F1 means. The same fields are included in manual train/validation evaluation CSVs and summaries. No new configuration setting is required; rerun evaluation to generate these fields for an existing checkpoint.
 
 For binary runs, the configured inference threshold is reported and the sweep is controlled by `test_evaluation.threshold_start`, `test_evaluation.threshold_stop`, and `test_evaluation.threshold_step`. It writes `test_metrics.csv`, `threshold_metrics.csv`, masks, overlays, summary JSON, and one plot per binary metric. Test overlays compare predictions with ground truth: separate colors identify ground-truth-only pixels, prediction-only pixels, and correct overlap, with a legend in the bottom-right corner. Multiclass overlays provide those distinctions for loci and inoculum and additionally identify wrong-class overlap. When an image has an optional join mask, its boundary is drawn in red so the annotation remains visible without hiding the prediction/ground-truth result inside it. Multiclass evaluation uses `argmax`, does not sweep thresholds, and writes `multiclass_metrics.png` instead. `test_metrics.csv` and `summary.json` include join-region Dice/IoU and `num_join_images` when the feature is enabled. Only currently complete, dimension-matched test pairs are evaluated.
 
@@ -355,7 +527,7 @@ python -m src.inference.val_train_set_eval \
   --checkpoint runs/fungi_segmentation_<timestamp>/fold_0/best_current.pt
 ```
 
-The saved run config is loaded automatically. The output CSV contains per-image rows plus `train_mean`, `validation_mean`, and `train_validation_mean` rows. Only overlays are written, under separate `overlays/train/` and `overlays/validation/` folders; masks, probability maps, and threshold plots are not produced. CSV, manual train/validation, and k-fold configurations are supported.
+The saved run config is loaded automatically. The output CSV contains per-image rows plus `train_mean`, `validation_mean`, and `train_validation_mean` rows. Only overlays are written, under separate `overlays/train/` and `overlays/validation/` folders; masks, probability maps, and threshold plots are not produced. CSV, CSV-kfold, and k-fold configurations are supported. K-fold memberships use the saved `cv` settings and checkpoint fold directory.
 
 ## Inference
 
@@ -363,7 +535,7 @@ For a single image or a non-recursive directory:
 
 ```bash
 python -m src.inference \
-  --config config.yaml \
+  --config multiclass-config-segformer.yaml \
   --checkpoint runs/fungi_segmentation_<timestamp>/fold_0/best_current.pt \
   --input data/images \
   --output outputs/inference
@@ -394,7 +566,7 @@ The older recursive binary workflow writes masks next to source images:
 
 ```bash
 python -m src.inference.in_folder \
-  --config config.yaml \
+  --config multiclass-config-segformer.yaml \
   --checkpoint runs/fungi_segmentation_<timestamp>/fold_0/best_current.pt \
   --input data/images
 ```
@@ -405,7 +577,7 @@ For images collected from other papers:
 
 ```bash
 python -m src.inference.other_test_data_evaluation \
-  --config config.yaml \
+  --config multiclass-config-segformer.yaml \
   --model runs/fungi_segmentation_<timestamp>/fold_0/best_current.pt \
   --input data/other-test-data
 ```
@@ -436,19 +608,60 @@ Training runs this automatically when `qualitative_evaluation.enabled` is true.
 
 The model factory currently supports:
 
-- `unetplusplus`, `unetplusplus_resnet18`, `unetplusplus_resnet34`, and `unetplusplus_resnet50`;
-- `segformer`, `segformer_mit_b3`, and `segformer_mit_b5`; and
-- `hrnetv2_w32` using MMSegmentation HRNetV2-W32 with its plain resize-concat FCN head;
-- `deeplabv3plus_resnet50` using SMP DeepLabV3+; and
+- `unetplusplus`, `unetplusplus_resnet18`, `unetplusplus_resnet34`, `unetplusplus_resnet50`, and `unetplusplus_resnet101`;
+- `segformer`, `segformer_mit_b3`, `segformer_mit_b4`, and `segformer_mit_b5`;
+- `hrnetv2_w18`, `hrnetv2_w32`, `hrnetv2_w40`, and `hrnetv2_w48` using MMSegmentation HRNetV2 with a plain resize-concat FCN head;
+- `deeplabv3plus_resnet18`, `deeplabv3plus_resnet34`, `deeplabv3plus_resnet50`, and `deeplabv3plus_resnet101` using SMP DeepLabV3+; and
 - `deeplabv3_resnet50` and `fcn_resnet50` torchvision baselines.
 
 U-Net++ decoder normalization accepts `batchnorm`, `instancenorm`, `layernorm`, or `identity`; attention can be enabled with `decoder_attention_type: scse`. HRNet uses the standard MMSeg SyncBN layers, while the SegFormer, SMP DeepLabV3+, and torchvision models use their own architecture-specific normalization.
 
-`multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, `multiclass-config-segformer.yaml`, and `multiclass-segformer-config.yaml` are independent multiclass experiments. `multiclass-segformer-mit-b3-geometry-config.yaml` is an obsolete compatibility experiment pending removal. They may tune patching, augmentations, losses, optimization, scheduling, and training duration separately; consult the selected YAML for exact values.
+`experiments/model_comparison_XL/` compares U-Net++/ResNet101, DeepLabV3+/ResNet101, SegFormer MiT-B3 (without refinement), and HRNetV2-W40/FCN, all with ImageNet encoder weights. Run `venv/bin/python -m src.run_experiments model_comparison_XL --validate-only` to check the dataset/configs, then omit `--validate-only` to train. HRNet W40 uses branches `(40, 80, 160, 320)` and the OpenMMLab W40 checkpoint; W32 configs and checkpoint shapes remain supported. See [experiment notes](experiments/README.md) for GPU smoke-test measurements.
+
+`multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` are independent multiclass experiments. They may tune patching, augmentations, losses, optimization, scheduling, and training duration separately; consult the selected YAML for exact values.
 
 Binary loss names include BCE aliases, `bce_dice`, `bce_dice_cldice`, `tversky`, `cldice`, `soft_cldice`, and `tversky_soft_cldice`. The clDice loss implementations use the paper's differentiable soft skeletonization, while reported hard-mask clDice uses CPU `skimage.morphology.skeletonize(method="zhang")`. Multiclass training supports `multiclass_ce_dice_loci_cldice`: cross-entropy plus foreground Dice plus loci soft-clDice.
 
-`multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` select `multiclass_adaptive_patch_ce_dice_loci_cldice`. For each sample independently, it detects whether the transformed target contains loci, inoculum, both, or neither and applies the corresponding `loss.patch_type_weights` formula. CE is a per-patch mean over pixels; loci Dice, inoculum Dice, and loci soft-clDice are per-patch values. Only terms with nonzero configured weights enter a patch loss, and soft-clDice is evaluated only for loci-bearing patches. Final loss is the arithmetic mean of the composed patch losses. Each patch-type row must explicitly contain `cross_entropy`, `dice_loci`, `dice_inoculum`, and `loci_cldice`; its finite, non-negative values must sum to `1.0`. Other multiclass experiment YAMLs retain the ordinary loss.
+`multiclass-config.yaml`, `multiclass-config-HRNet.yaml`, `multiclass-config-deeplabV3+.yaml`, and `multiclass-config-segformer.yaml` select `multiclass_adaptive_patch_ce_dice_loci_cldice`. For each sample independently, it detects whether the transformed target contains loci, inoculum, both, or neither and applies the corresponding `loss.patch_type_weights` formula. CE and categorical focal loss are per-patch means over pixels; loci Dice, inoculum Dice, loci Tversky, and loci soft-clDice are per-patch values. Terms with zero configured weight are not computed for that patch, and soft-clDice is evaluated only for loci-bearing patches. Final loss is the arithmetic mean of the composed patch losses. Each patch-type row must explicitly contain `cross_entropy`, `dice_loci`, `dice_inoculum`, and `loci_cldice`, and may add `focal` and `tversky_loci` (both default to zero for older configs); its values must be finite and non-negative with a positive total. Adaptive rows are used literally without normalization: disabling terms does not increase the remaining coefficients. Other multiclass experiment YAMLs retain the ordinary loss.
+
+`multiclass-config-segformer.yaml` replaces CE with focal in both weight tables while retaining explicit zero CE weights. Set `loss.focal_gamma: 2.0` and `loss.focal_alpha: null` for unweighted categorical focal loss: `-alpha[target] * (1 - softmax(logits)[target])**gamma * log_softmax(logits)[target]`. Gamma must be finite and non-negative; alpha can be null (all classes have weight one) or a finite, non-negative three-element list ordered `[background, loci, inoculum]`. Alpha scales the pixel loss without renormalization. Gamma zero with null alpha is ordinary CE. This implementation uses stable PyTorch log-softmax; the installed SMP focal implementation uses one-vs-rest sigmoid losses, so it is not used for this categorical CE replacement. No dependency is added, and the existing adaptive loss name remains supported.
+
+Metrics include `train_focal`, `val_focal`, `train_weighted_focal`, and `val_weighted_focal`. Raw CE/focal diagnostics average over the full batch with skipped samples contributing zero; a completely disabled term logs zero without being evaluated. Weighted diagnostics sum to the total loss. Both train and validation use the same focal parameters and patch-type weights. TracIn must also use matching focal parameters.
+
+Loci Tversky is enabled initially only in `multiclass-config-segformer.yaml`. Each `patch_type_weights` row accepts `tversky_loci`; the loci-only and loci-plus-inoculum rows use an additional weight of 0.1 while their other weights remain unchanged. Adaptive coefficients are literal and are not normalized. Other experiment YAMLs have not been modified. The fixed-weight table exposes the optional term with zero weight by default.
+
+```yaml
+loss:
+  tversky_alpha: 0.3     # penalty for false-positive loci
+  tversky_beta: 0.7      # penalty for missed loci (false negatives)
+  tversky_smooth: 1.0e-6
+  tversky_eps: 1.0e-7
+  # In each complete patch_type_weights row, add:
+  # tversky_loci: 0.1   # loci_only / loci_and_inoculum
+  # tversky_loci: 0.0   # background_only / inoculum_only
+```
+
+The term uses `p = softmax(logits)[:, 1]` and `y = (target == 1)`, with score `(TP + smooth) / max(TP + alpha*FP + beta*FN + smooth, eps)` and loss `1 - score`. SMP's normal forward pass aggregates across the batch, so we reuse its public score method with spatial-only reduction and average the weighted per-patch losses ourselves. No sigmoid is applied to the isolated loci logit. Background and inoculum pixels inside a loci-bearing patch are valid negative pixels. Patches without target loci contribute zero, even in fixed mode. Zero-weight terms are skipped before evaluation. Alpha/beta must be finite, non-negative, and not both zero; smooth must be finite and non-negative, and eps finite and positive. Gamma is fixed at 1 (ordinary Tversky).
+
+Current class Dice uses `(2*TP + s)/(sum(p) + sum(y) + s)` with `loss.smooth: 1e-6`; Soft-clDice has its separate `cldice_smooth: 1.0`. Installed SMP 0.5.0 Dice/Tversky defaults are `smooth=0`, `eps=1e-7`. SMP 0.5.0 Dice internally uses the Tversky form with alpha=beta=0.5, so matching this project's Dice additive smoothing exactly requires `tversky_smooth = loss.smooth / 2` at those alpha/beta values. Small smoothing avoids materially biasing scores on tiny targets; no universal optimum is assumed. Tune on validation data; increasing beta relative to alpha emphasizes loci recall. See [SMP loss documentation](https://smp.readthedocs.io/en/docs/losses.html).
+
+Metrics add `train_loci_tversky_loss`, `val_loci_tversky_loss`, and their `weighted_loci_tversky_loss` counterparts to the existing CSV/JSON/TensorBoard diagnostics. Raw values average over the full batch with zero for skipped samples; only weighted values contribute to total loss. Saved configs retain all four Tversky parameters and weight tables; TracIn analysis must match these settings.
+
+To switch these four adaptive experiments to a fixed formula, change only `loss.weighting` from `adaptive` to `fixed`. Keep the existing loss name. Both `patch_type_weights` and `fixed_weights` stay visible in the YAML and saved run config. Fixed weights default to:
+
+```yaml
+loss:
+  name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: fixed # adaptive restores the patch-type table
+  fixed_weights:
+    cross_entropy: 0.25
+    dice_loci: 0.25
+    dice_inoculum: 0.25
+    loci_cldice: 0.25
+  # Retain patch_type_weights and shared iteration/smoothing settings.
+```
+
+The fixed weights (including optional `focal` and `tversky_loci`) are independently configurable, finite, non-negative, and must sum to `1.0`. Fixed mode applies the existing nonzero-weight terms to every patch, including patches with absent foreground classes. The optional loci Tversky term always skips loci-free targets, including in fixed mode. It averages complete patch losses across the batch and reports the same weighted components. In this mode, `validation.full_image.soft_cldice_foreground_only` does not mask diagnostic validation loss; the fixed formula also applies to every validation loss patch. Full-image hard-clDice, scheduler monitors, and checkpoint selection are unaffected. Old configs without `weighting` remain adaptive. For TracIn, set the same weighting mode and active fixed weights as the saved training config.
 
 The `multiclass_geometry_ce_dice_loci_cldice` geometry-weighting loss is obsolete, retained only for compatibility with existing configs and checkpoints, and should not be selected for new experiments. It is planned for later removal.
 
@@ -457,16 +670,132 @@ The `multiclass_geometry_ce_dice_loci_cldice` geometry-weighting loss is obsolet
 For binary target-specific patch diagnostics:
 
 ```bash
-python -m src.patching.explain --config config.yaml --target loci --epoch 1
+python -m src.patching.explain --config multiclass-config-segformer.yaml --target loci --epoch 1
 python -m src.patching.explain \
-  --config config.yaml \
+  --config multiclass-config-segformer.yaml \
   --target loci \
   --image "data/images/example.tif" \
   --epoch 1
 ```
 
-The command reports candidate, kept, discarded, normal, and scaled-context patch counts, scale statistics, and split/source summaries. With `--image`, it writes an overlay under `outputs/<project>/patching_explain/`. The maintained patching behavior and limitations of this binary diagnostic are described in [PATCHING_DESCRIPTION.md](PATCHING_DESCRIPTION.md).
+The command reports candidate, kept, discarded, normal, and scaled-context patch counts, scale statistics, and split/source summaries. For a valid CSV split, its final stdout table shows how many background-only patches the train set would select at 5%, 10%, 15%, 20%, and 25%; each value applies the production quota independently per training image. With `--image`, it writes an overlay under `outputs/<project>/patching_explain/`. The maintained patching behavior and limitations of this binary diagnostic are described in [PATCHING_DESCRIPTION.md](PATCHING_DESCRIPTION.md).
 
 ## Development layout
 
 See [DESCRIPTION.md](DESCRIPTION.md) for the module map, data flow, output ownership, and maintenance boundaries.
+
+## Leave-one-group-out evaluation
+
+`leave-one-out.yaml` runs SegFormer leave-one-group-out evaluation, holding out one
+group at a time. Select `strain` or `medium` using `split.group_column`.
+This workflow uses every usable image assigned in the metadata CSV, ignoring its
+original `split` label. It requires `filename` and the selected nonempty group column,
+complete image/mask sets, unique metadata assignments, and at least two usable groups.
+Unavailable CSV images produce named warnings. All splits are at source-image level.
+
+```bash
+venv/bin/python -m src.leave_one_out --config leave-one-out.yaml --validate-only
+venv/bin/python -m src.leave_one_out --config leave-one-out.yaml
+venv/bin/python -m src.leave_one_out --resume-run <run-directory>
+```
+
+`--validate-only` discovers inputs and reports memberships, job counts, and policy
+without creating a run or constructing models. `--config` and `--resume-run` are
+mutually exclusive. Resume reloads the saved config and verifies its signature,
+metadata, memberships, and frozen policy. It skips completed training/evaluation
+stages and restarts interrupted training from epoch 1 with the recorded seed.
+A failed stage stops the workflow while preserving completed stages.
+
+The two values of `leave_one_out.mode` are:
+
+- `fast` (selected in the supplied YAML): initialize one fresh model per held-out
+  group and train on all remaining images for exactly `train.epochs`, without
+  validation, early stopping, or validation-selected checkpoints. Use the absolute
+  named rates in `leave_one_out.fast.lr_schedule`. `start_epoch` means the first
+  epoch whose optimizer updates use those rates. Entries start at 1 and increase
+  strictly; rates must be positive and finite and the first entry must match the
+  optimizer. The final entry continues through any additional epochs; shorter
+  runs use only their schedule prefix. The supplied policy came from previous
+  training and is recorded as such, not as an independently nested estimate.
+- `nested`: train `cv.n_splits` inner models for the full epoch budget, with
+  ReduceLROnPlateau monitoring `val_loss` and best-checkpoint selection on
+  `val_balanced`. Select the earliest epoch with the highest equally weighted
+  complete inner-fold mean balanced score. Aggregate LR reductions by ordinal,
+  requiring `ceil(minimum_fold_fraction * n_splits)` observations and rounding
+  median reduction epochs upward. Replay reductions after their scheduled epoch,
+  respecting factor, named minimum rates, and epsilon. Then train a fresh model
+  on all development images for the selected epoch count.
+
+An omitted mode defaults to `nested`. Fast mode ignores inner-CV, epoch-selection,
+and aggregation settings and the copied top-level plateau scheduler; nested mode
+ignores the fast schedule. Switching the supplied YAML to `nested` is sufficient
+because it retains the inner-training settings. With four outer groups and four
+inner folds, fast mode runs 4 training jobs and nested mode runs 20.
+
+Both modes save `outer_groups/<safe-group>/refit/final.pt` and evaluate it once on
+that group's held-out images. Policy freezing precedes any outer evaluation;
+outer scores never select epochs, rates, or checkpoints. Nested mode additionally
+evaluates inner best checkpoints when `evaluate_inner_checkpoints` is true.
+Explicit outer evaluation uses ordinary stitching, join-mask handling, masks,
+probabilities, overlays, and metric plots. The dedicated workflow always evaluates
+its final models; ordinary `test_evaluation.enabled` controls ordinary training only.
+
+Each group has `policy/refit_policy.json`, `policy/fixed_lr_schedule.csv`, training
+metrics, `refit/test-evaluation/`, and `comparison/`. Only nested mode creates
+`inner/fold_<n>/` and mean-validation-curve CSV/PNG files. Root `comparison/` contains
+`summary.csv`, `per_image_comparison.csv`, `report.json`, `metric_comparison.png`, and
+`loss_curves.png`. Reports distinguish equal-weight group means from pooled image
+means. Nested inner results average scores per image before pooling, without
+ensembling predictions; per-image differences compare refit against that mean.
+See [the workflow specification](leave-one-out-plan.md) for policy details.
+
+### Audit fixes and compatibility
+
+- Image/mask discovery rejects duplicate stems and names conflicting paths, including optional masks. Exclusion warnings name the affected sources.
+- Source RGB decoding is shared by training, validation, and analysis: `I;16` TIFF values are converted to 8-bit by taking the high byte before RGB replication. Existing models trained with the earlier TIFF conversion may require retraining on consistently decoded inputs.
+- Inference resizes probabilities back to the original patch footprint before edge cropping and overlap averaging when `data.image_size` changes model input size.
+- Completed TracIn folds are reusable only when analysis settings, run identity, effective training config, memberships, patch manifest, and SHA-256 hashes of source/mask/checkpoint contents match. Validation happens before output metadata is changed. Older results without these fingerprints require a fresh output directory or `--force`; partial force must cover every incompatible fold. HRNet's `decoder.conv_seg` classifier is included in `head` scope.
+- Training resume rebuilds final summaries even when all folds have completed, and marks the run complete only after those summaries are saved. Restarting an incomplete single-fold run removes that fold's direct `test-evaluation/epoch_*` artifacts.
+- Nested leave-one-out accepts scalar, named mapping, or optimizer-group-ordered list `scheduler.min_lr` values and validates them before inner training. Group order is encoder then decoder for differential rates, or the single default group otherwise.
+
+## Model complexity benchmark
+
+```bash
+python -m src.analysis.model_complexity --config multiclass-config.yaml
+python -m src.analysis.model_complexity --config multiclass-config.yaml --patch-size 1024
+```
+
+Exports `outputs/model_complexity/model_complexity.csv` and `model_complexity.md`
+(use `--output-dir` to change this). Rows cover SegFormer B0–B3, DeepLabV3+ and
+U-Net++ ResNet18/34/50/101, and HRNetV2-W18/W32/W40/W48 in size order. All widths use the existing MMSeg HRNet/FCN adapter and
+matching `open-mmlab://msra/hrnetv2_w<width>` ImageNet checkpoints, without changing
+backbone libraries. Factory names include `hrnetv2_w18`, `hrnetv2_w48`,
+`deeplabv3plus_resnet18`, and `deeplabv3plus_resnet34`; use the same name for
+HRNet's `encoder_name`, or the matching `resnet18`/`resnet34` for DeepLabV3+.
+
+The supplied config provides patch size, input channels, output classes, and its
+own architecture's model settings. Other architectures use their checked-in root
+training YAMLs. Override these with repeated `--model-config 'SegFormer=path.yaml'`
+(the architecture labels are `SegFormer`, `DeepLabV3+`, `UNet++`, `HRNet`). Each
+variant changes only the factory name/backbone and forces `encoder_weights: imagenet`;
+weights may download through the normal training loader. Effective model settings
+are included in the CSV. Refinement settings are preserved: B0 with refinement
+enabled is reported as unsupported, since the existing refinement supports B1–B3.
+
+Uses the already-required **MMEngine FlopAnalyzer**, derived from fvcore, on CPU.
+The column is **GFLOPs (FMA=1)**: one fused multiply-add counts as one operation,
+plus supported normalization/interpolation operations. This is neither a pure MAC
+count nor the convention counting a multiply and addition as two FLOPs. Uncounted
+operators appear in Notes and mark the row `partial`; these estimates must not be
+read as complete FLOP totals. Counts come from actual model and `.encoder`
+parameters; CSV also includes trainable parameters, settings and runtime metadata.
+
+CUDA measurements use batch 1, float32, eval and inference mode, two warmups,
+synchronization and a peak reset immediately before the measured forward. Peak
+VRAM is `max_memory_allocated` in GiB, including weights/input/output, excluding
+reserved allocator memory. CPU profiling precedes CUDA transfer, and models,
+tensors and cached CUDA allocations are released between rows. `--device cpu`
+reports VRAM as N/A; default uses CUDA when available. This measures inference,
+not training, optimizer state or the configured training loss. OOM, unsupported
+models and other errors are recorded per row; profiling failure does not prevent
+an independent VRAM attempt. Results are saved after each row.

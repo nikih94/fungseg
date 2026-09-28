@@ -20,25 +20,20 @@ from src.data.patch_cache import (
     build_static_patch_cache,
     build_static_validation_patch_cache,
 )
-from src.data.discovery import discover_image_mask_pairs, discover_image_mask_sets
-from src.data.fives import FivesPatchDataset, load_fives_training_records
-from src.data.folds import (
-    SplitDefinition,
-    make_csv_kfold_splits,
-    make_csv_train_val_test_split,
-    make_grouped_kfold_splits,
-    make_manual_train_val_split,
+from src.data.fives import FivesPatchDataset
+from src.data.folds import SplitDefinition
+from src.data.training_setup import (
+    SOFT_CLDICE_LOSS_NAMES, _as_split_definition, build_splits, prepare_training_inputs,
 )
 from src.data.sampling import patch_distribution
-from src.data.soft_cldice_iterations import map_training_iterations_to_sources
 from src.engine.trainer import Trainer, best_checkpoint_specs
 from src.losses.factory import build_loss
 from src.losses.geometry import build_geometry_weight_map_builder
 from src.models.factory import build_model
 from src.optim.factory import build_optimizer
-from src.patching import build_original_image_records, build_patch_records
+from src.patching import build_patch_records
 from src.schedulers.factory import build_scheduler
-from src.utils.config import config_for_persistence, load_config, resolve_mask_dir
+from src.utils.config import config_for_persistence, load_config
 from src.utils.io import ensure_dir, save_csv, save_json, save_yaml
 from src.utils.logging import setup_logger
 from src.utils.seed import set_seed
@@ -49,19 +44,6 @@ from src.utils.run_resume import (
 
 
 TORCH_SHARING_STRATEGY = "file_system"
-SOFT_CLDICE_LOSS_NAMES = {
-    "bce_dice_cldice",
-    "bce_dice_soft_cldice",
-    "bcedicecldice",
-    "cldice",
-    "soft_cldice",
-    "softcldice",
-    "tversky_soft_cldice",
-    "tversky_softcldice",
-    "multiclass_ce_dice_loci_cldice",
-    "multiclass_adaptive_patch_ce_dice_loci_cldice",
-    "multiclass_geometry_ce_dice_loci_cldice",
-}
 
 
 def configure_torch_multiprocessing() -> str:
@@ -332,74 +314,12 @@ def parse_args() -> argparse.Namespace:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--config", help="Path to the YAML config file (default: config.yaml).")
     source.add_argument("--resume-run", help="Existing run directory; its saved config.yaml is authoritative.")
-    return parser.parse_args()
-
-
-def _as_split_definition(split: SplitDefinition | tuple[list[str], list[str]]) -> SplitDefinition:
-    if isinstance(split, SplitDefinition):
-        return split
-    train_sources, val_sources = split
-    return SplitDefinition(
-        train_sources=list(train_sources),
-        val_sources=list(val_sources),
-        test_sources=[],
-    )
-
-
-def build_splits(config: dict, original_records: list) -> tuple[list[SplitDefinition], str]:
-    source_ids = [record.source_id for record in original_records]
-    split_cfg = config.get("split", {})
-    split_mode = str(split_cfg.get("mode", "train_val")).lower()
-
-    if split_mode == "csv":
-        split = make_csv_train_val_test_split(
-            source_ids,
-            csv_path=split_cfg.get("csv_path", "data/image_splits.csv"),
-        )
-        return [split], split_mode
-
-    if split_mode == "csv_kfold":
-        splits = make_csv_kfold_splits(
-            source_ids,
-            csv_path=split_cfg.get("csv_path", "data/image_splits.csv"),
-            n_splits=int(config["cv"]["n_splits"]),
-            shuffle_groups=bool(config["cv"]["shuffle_groups"]),
-            random_state=int(config["cv"]["random_state"]),
-        )
-        return splits, split_mode
-
-    if split_mode == "kfold":
-        splits = make_grouped_kfold_splits(
-            source_ids,
-            n_splits=int(config["cv"]["n_splits"]),
-            shuffle_groups=bool(config["cv"]["shuffle_groups"]),
-            random_state=int(config["cv"]["random_state"]),
-        )
-        return [_as_split_definition(split) for split in splits], split_mode
-
-    if split_mode == "train_val":
-        splits = make_manual_train_val_split(
-            source_ids,
-            val_source_ids=split_cfg.get("val_source_ids", []),
-        )
-        split_definitions = [_as_split_definition(split) for split in splits]
-        requested_test_sources = split_cfg.get("test_source_ids", [])
-        if requested_test_sources:
-            test_split = make_manual_train_val_split(source_ids, requested_test_sources)[0][1]
-            split_definitions = [
-                SplitDefinition(
-                    train_sources=split.train_sources,
-                    val_sources=split.val_sources,
-                    test_sources=test_split,
-                )
-                for split in split_definitions
-            ]
-        return split_definitions, split_mode
-
-    raise ValueError(
-        f"Unsupported split mode: {split_mode}. Expected 'csv', 'csv_kfold', "
-        "'train_val', or 'kfold'."
-    )
+    parser.add_argument("--run-dir", help="New run directory; route auxiliary outputs inside it.")
+    # --resume-run is already in the config-source group; check the cross-group conflict.
+    args = parser.parse_args()
+    if args.run_dir and args.resume_run:
+        parser.error("--run-dir cannot be combined with --resume-run")
+    return args
 
 
 def build_full_image_validation_patching_config(patching_config: dict) -> dict:
@@ -614,341 +534,62 @@ def log_fold_summary(
     # )
 
 
-def main() -> None:
-    args = parse_args()
-    resume_run = Path(args.resume_run).resolve() if args.resume_run else None
-    config_path = resume_run / "config.yaml" if resume_run else Path(args.config or "config.yaml")
-    if resume_run is not None and not config_path.is_file():
-        raise FileNotFoundError(f"Resume run has no saved config: {config_path}")
-    config = load_config(config_path)
-    training_date = datetime.now().astimezone().date().isoformat()
-
-    set_seed(int(config["train"]["seed"]))
-    device = resolve_device(str(config["train"].get("device", "auto")))
-
-    project_name = config["project"]["name"]
-    runs_root = ensure_dir(Path(config["paths"]["runs_dir"]))
-    run_dir = resume_run if resume_run is not None else create_run_dir(runs_root, project_name)
-    outputs_root = ensure_dir(Path(config["paths"]["outputs_dir"]) / project_name)
-    logger = setup_logger("train", run_dir / "logs")
-    if resume_run is None:
-        save_yaml(
-            run_dir / "config.yaml",
-            config_for_persistence(config, training_date=training_date),
-        )
-    sharing_strategy = configure_torch_multiprocessing()
-    logger.info("Using device: %s", device)
-    logger.info("Run directory: %s", run_dir)
-    logger.info("Torch multiprocessing sharing strategy: %s", sharing_strategy)
-
-    segmentation_mode = str(config.get("segmentation", {}).get("mode", "binary")).lower()
-    join_masks_cfg = config.get("join_masks", {})
-    optional_mask_dirs = (
-        {"join": join_masks_cfg["masks_dir"]}
-        if segmentation_mode == "multiclass" and join_masks_cfg.get("enabled", False)
-        else None
-    )
-    merge_join_masks = bool(join_masks_cfg.get("merge_with_loci", False))
-    if segmentation_mode == "multiclass":
-        mask_dir = Path(config["paths"]["mask_dirs"]["loci"])
-        pairs, diagnostics = discover_image_mask_sets(
-            config["paths"]["images_dir"],
-            {
-                "loci": config["paths"]["mask_dirs"]["loci"],
-                "inoculum": config["paths"]["mask_dirs"]["inoculum"],
-            },
-            config["data"]["image_extensions"],
-            optional_mask_dirs=optional_mask_dirs,
-        )
-    else:
-        mask_dir = resolve_mask_dir(config)
-        pairs, diagnostics = discover_image_mask_pairs(
-            config["paths"]["images_dir"],
-            mask_dir,
-            config["data"]["image_extensions"],
-        )
-    if not pairs:
-        raise RuntimeError("No matched image/mask pairs were found.")
-    if segmentation_mode == "multiclass":
-        for class_name, stems in diagnostics["missing_masks"].items():
-            if stems:
-                logger.warning("Missing %s masks for %s images: %s", class_name, len(stems), ", ".join(stems))
-        for class_name, stems in diagnostics["missing_images"].items():
-            if stems:
-                logger.warning("Found %s %s masks without matching images.", len(stems), class_name)
-        if diagnostics.get("dimension_mismatches"):
-            logger.warning(
-                "Excluded %s image/mask sets with dimension mismatches.",
-                len(diagnostics["dimension_mismatches"]),
-            )
-        if diagnostics.get("optional_dimension_mismatches"):
-            logger.warning(
-                "Ignored %s optional join masks with dimension mismatches.",
-                len(diagnostics["optional_dimension_mismatches"]),
-            )
-    else:
-        if diagnostics["missing_masks"]:
-            logger.warning("Missing masks for %s images.", len(diagnostics["missing_masks"]))
-        if diagnostics["missing_images"]:
-            logger.warning("Found %s masks without matching images.", len(diagnostics["missing_images"]))
-
-    original_records = build_original_image_records(pairs)
-    iterations_csv = config["loss"].get("iterations_csv")
-    if (
-        iterations_csv
-        and str(config["loss"]["name"]).lower() not in SOFT_CLDICE_LOSS_NAMES
-    ):
-        raise ValueError(
-            "loss.iterations_csv requires a loss that contains Soft-clDice."
-        )
-    soft_cldice_iterations = (
-        map_training_iterations_to_sources(iterations_csv, original_records)
-        if iterations_csv
-        else None
-    )
-    fives_patch_records = load_fives_training_records(config)
-    splits, split_mode = build_splits(config, original_records)
-    manifest_rows = split_manifest_rows(splits)
-    if resume_run is not None:
-        manifest_path = run_dir / "split_manifest.json"
-        if not manifest_path.is_file():
-            raise RuntimeError(f"Cannot resume without split manifest: {manifest_path}")
-        saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8")).get("splits", [])
-        if saved_manifest != manifest_rows:
-            raise RuntimeError("Saved split manifest does not match rediscovered data and recomputed splits.")
-    else:
-        save_csv(run_dir / "split_manifest.csv", manifest_rows)
-        save_json(run_dir / "split_manifest.json", {"splits": manifest_rows})
-    log_run_summary(
-        logger,
-        config,
-        device,
-        num_images=len(original_records),
-        split_mode=split_mode,
-        mask_dir=mask_dir,
-    )
-    if fives_patch_records:
-        logger.info(
-            "FIVES auxiliary training enabled | images=%s | patches_per_image=4 | total_patches=%s",
-            len({record.source_id for record in fives_patch_records}),
-            len(fives_patch_records),
-        )
-    if soft_cldice_iterations is not None:
-        logger.info(
-            "Per-image Soft-clDice iterations enabled | csv=%s | images=%s | "
-            "minimum=%s | maximum=%s",
-            iterations_csv,
-            len(soft_cldice_iterations),
-            min(soft_cldice_iterations.values()),
-            max(soft_cldice_iterations.values()),
-        )
-        if fives_patch_records:
-            logger.info(
-                "FIVES patches use the fixed fallback loss.iterations=%s.",
-                config["loss"]["iterations"],
-            )
-
-    fold_results = []
-    fold_test_results: list[dict] = []
-    checkpoint_test_results: list[dict] = []
-    checkpoint_comparison_summary: list[dict] = []
-    configured_checkpoint_specs = best_checkpoint_specs(config["checkpointing"])
-    include_last_checkpoint = bool(
-        config.get("test_evaluation", {}).get("include_last_checkpoint", False)
-    )
-    primary_checkpoint_name = str(
-        config["checkpointing"]["selections"][
-            config["checkpointing"]["primary"]
-        ]["filename"]
-    )
-    cross_fold_test_summary: dict | None = None
-    all_epoch_rows: list[dict[str, float]] = []
+def run_training_stage(
+    config: dict, original_records: list, split: SplitDefinition,
+    fold_dir: Path, device: torch.device, logger, *,
+    fives_patch_records: list | None = None,
+    soft_cldice_iterations: dict | None = None, static_cache=None,
+    fold_index: int = 0, total_folds: int = 1,
+    epoch_metrics_callback=None, refit: bool = False,
+) -> dict:
+    """Shared model/data/trainer construction for ordinary folds and outer refits."""
+    fold_dir = ensure_dir(fold_dir)
+    tensorboard_dir = ensure_dir(fold_dir / "tensorboard")
+    fives_patch_records = fives_patch_records or []
     data_cfg = config["data"]
-    patching_cfg = {
-        **config["patching"],
-        "include_join_masks": merge_join_masks,
-    }
+    segmentation_mode = config["segmentation"]["mode"]
+    join_masks_cfg = config.get("join_masks", {})
+    merge_join_masks = bool(join_masks_cfg.get("merge_with_loci", False))
+    patching_cfg = {**config["patching"], "include_join_masks": merge_join_masks}
     validation_cfg = config["validation"]
-    full_image_validation_patching_cfg = build_full_image_validation_patching_config(
-        patching_cfg
-    )
+    full_image_validation_patching_cfg = build_full_image_validation_patching_config(patching_cfg)
     augmentations_cfg = config.get("augmentations", {})
     target_weight_builder = build_geometry_weight_map_builder(config["loss"])
-    total_folds = len(splits)
-    completed_folds: list[int] = []
-    first_incomplete = 0
-    if resume_run is not None:
-        existing_fold_rows = read_csv_rows(run_dir / "fold_metrics.csv")
-        completed_folds = contiguous_completed_folds(existing_fold_rows, total_folds)
-        test_required = bool(config.get("test_evaluation", {}).get("enabled", True))
-        for completed_fold in completed_folds:
-            validate_completed_fold(
-                run_dir,
-                completed_fold,
-                test_required,
-                [
-                    *[filename for filename, _, _, _ in configured_checkpoint_specs],
-                    *(["last.pt"] if include_last_checkpoint else []),
-                ],
-            )
-        first_incomplete = len(completed_folds)
-        removed = clean_incomplete_folds(run_dir, first_incomplete, total_folds)
-        # Preserve only completed-fold rows in run-level incremental artifacts.
-        save_csv(run_dir / "fold_metrics.csv", [row for row in existing_fold_rows if int(row["fold"]) < first_incomplete])
-        existing_epoch_rows = read_csv_rows(run_dir / "epoch_metrics.csv")
-        save_csv(run_dir / "epoch_metrics.csv", [row for row in existing_epoch_rows if int(row["fold"]) < first_incomplete])
-        comparison_path = run_dir / "test-evaluation" / "checkpoint_comparison.csv"
-        old_comparisons = read_csv_rows(comparison_path)
-        if old_comparisons:
-            save_csv(comparison_path, [row for row in old_comparisons if int(row["fold"]) < first_incomplete])
-        append_resume_history(run_dir, {
-            "first_incomplete_fold": first_incomplete,
-            "completed_folds": completed_folds,
-            "removed_partial_artifacts": removed,
-            "note": "Incomplete fold restarts at epoch 1 with current code and saved config.",
-        })
-        if first_incomplete >= total_folds:
-            atomic_json(run_dir / "run_state.json", {
-                "total_folds": total_folds, "completed_folds": completed_folds,
-                "active_fold": None, "attempt_count": 1, "status": "complete",
-            })
-            logger.info("All %s folds are already complete; nothing to resume.", total_folds)
-            return
-    state_path = run_dir / "run_state.json"
-    previous_attempts = 0
-    if state_path.is_file():
-        previous_attempts = int(json.loads(state_path.read_text(encoding="utf-8")).get("attempt_count", 0))
-    attempt_count = previous_attempts + 1
-    atomic_json(state_path, {
-        "total_folds": total_folds, "completed_folds": completed_folds,
-        "active_fold": first_incomplete if first_incomplete < total_folds else None,
-        "attempt_count": attempt_count, "status": "running",
-    })
-
-    if resume_run is not None:
-        # Reconstruct aggregation state without changing completed fold artifacts.
-        for row in read_csv_rows(run_dir / "fold_metrics.csv"):
-            converted = {}
-            for key, value in row.items():
-                try:
-                    converted[key] = float(value) if key != "fold" and value != "" else (int(value) if key == "fold" else None)
-                except (TypeError, ValueError):
-                    converted[key] = value
-            fold_results.append(converted)
-        all_epoch_rows.extend(read_csv_rows(run_dir / "epoch_metrics.csv"))
-        for raw_row in read_csv_rows(run_dir / "test-evaluation" / "checkpoint_comparison.csv"):
-            row = dict(raw_row)
-            for key in ("fold", "selection_epoch", "num_test_images", "num_join_images"):
-                if row.get(key) not in (None, ""):
-                    row[key] = int(row[key])
-            for key, value in list(row.items()):
-                if (key == "selection_value" or key.startswith("mean_")) and value not in (None, ""):
-                    row[key] = float(value)
-            checkpoint_test_results.append(row)
-        for row in checkpoint_test_results:
-            if row.get("checkpoint_name") != primary_checkpoint_name:
-                continue
-            converted = {
-                key: value for key, value in row.items()
-                if key.startswith("mean_") or key in {
-                    "fold", "checkpoint", "output_dir", "threshold",
-                    "num_test_images", "num_join_images",
-                }
-            }
-            fold_test_results.append(converted)
-        if checkpoint_test_results:
-            checkpoint_comparison_summary = persist_checkpoint_test_comparison(
-                run_dir / "test-evaluation", checkpoint_test_results, total_folds,
-                persist_per_fold=False,
-            )
-        if fold_test_results and total_folds > 1:
-            cross_fold_test_summary = persist_cross_fold_test_summary(
-                run_dir / "test-evaluation", fold_test_results
-            )
-
-    cache_enabled = bool(data_cfg.get("train_patch_cache", {}).get("enabled", True))
     static_iteration_cfg = config["loss"].get("static_patch_iterations", {})
     compute_static_iterations = (
-        cache_enabled
+        static_cache is not None and soft_cldice_iterations is None
+        and str(config["loss"]["name"]).lower() in SOFT_CLDICE_LOSS_NAMES
+        and bool(static_iteration_cfg.get("enabled", True))
+    )
+    split_mode = config["split"]["mode"]
+    train_sources = split.train_sources
+    val_sources = split.val_sources
+    test_sources = split.test_sources
+
+    train_originals = [record for record in original_records if record.source_id in set(train_sources)]
+    val_originals = [record for record in original_records if record.source_id in set(val_sources)]
+    test_originals = [record for record in original_records if record.source_id in set(test_sources)]
+    full_image_enabled = not refit and bool(validation_cfg["full_image"]["enabled"])
+    full_image_val_originals = select_full_image_validation_records(
+        val_originals, validation_cfg
+    )
+    validation_patch_cache_cfg = validation_cfg["full_image"].get(
+        "patch_cache", {}
+    )
+    validation_patch_cache_enabled = (
+        full_image_enabled
+        and bool(validation_patch_cache_cfg.get("enabled", False))
+    )
+    compute_validation_static_iterations = (
+        validation_patch_cache_enabled
         and soft_cldice_iterations is None
         and str(config["loss"]["name"]).lower() in SOFT_CLDICE_LOSS_NAMES
         and bool(static_iteration_cfg.get("enabled", True))
     )
-    static_cache = None
-    if cache_enabled:
-        training_source_ids = {
-            source_id for split in splits for source_id in split.train_sources
-        }
-        cache_originals = [
-            record for record in original_records
-            if record.source_id in training_source_ids
-        ]
-        static_cache = build_static_patch_cache(
-            cache_originals,
-            run_dir,
-            patching_cfg,
-            segmentation_mode=segmentation_mode,
-            merge_join_masks=merge_join_masks,
-            compute_soft_cldice_iterations=compute_static_iterations,
-            iteration_margin=int(static_iteration_cfg.get("margin_iterations", 10)),
-            iteration_round_up_to=int(static_iteration_cfg.get("round_up_to", 10)),
-        )
-        atexit.register(static_cache.cleanup)
-        iteration_values = [
-            record.soft_cldice_iterations for record in static_cache.records
-            if record.soft_cldice_iterations is not None
-        ]
-        logger.info(
-            "Static training cache ready | regions=%s | region_size=%sx%s | "
-            "sources=%s | soft_cldice_iterations=%s",
-            len(static_cache.records),
-            int(patching_cfg["patch_size"]) + int(patching_cfg["overlap"]),
-            int(patching_cfg["patch_size"]) + int(patching_cfg["overlap"]),
-            len(cache_originals),
-            (
-                f"{min(iteration_values)}-{max(iteration_values)}"
-                if iteration_values else "fixed-or-csv"
-            ),
-        )
-
-    for fold_index, split in enumerate(splits):
-        if fold_index in completed_folds:
-            logger.info("Skipping completed fold %s", fold_index)
-            continue
-        atomic_json(state_path, {
-            "total_folds": total_folds, "completed_folds": completed_folds,
-            "active_fold": fold_index, "attempt_count": attempt_count, "status": "running",
-        })
-        logger.info("Preparing fold %s", fold_index)
-        set_seed(int(config["train"]["seed"]) + fold_index)
-        fold_dir = ensure_dir(run_dir / f"fold_{fold_index}")
-        tensorboard_dir = ensure_dir(fold_dir / "tensorboard")
-        train_sources = split.train_sources
-        val_sources = split.val_sources
-        test_sources = split.test_sources
-
-        train_originals = [record for record in original_records if record.source_id in set(train_sources)]
-        val_originals = [record for record in original_records if record.source_id in set(val_sources)]
-        test_originals = [record for record in original_records if record.source_id in set(test_sources)]
-        full_image_enabled = bool(validation_cfg["full_image"]["enabled"])
-        full_image_val_originals = select_full_image_validation_records(
-            val_originals, validation_cfg
-        )
-        validation_patch_cache_cfg = validation_cfg["full_image"].get(
-            "patch_cache", {}
-        )
-        validation_patch_cache_enabled = (
-            full_image_enabled
-            and bool(validation_patch_cache_cfg.get("enabled", False))
-        )
-        compute_validation_static_iterations = (
-            validation_patch_cache_enabled
-            and soft_cldice_iterations is None
-            and str(config["loss"]["name"]).lower() in SOFT_CLDICE_LOSS_NAMES
-            and bool(static_iteration_cfg.get("enabled", True))
-        )
-        validation_patch_cache = None
-        validation_iteration_values: list[int] = []
+    validation_patch_cache = None
+    validation_iteration_values: list[int] = []
+    writer = None
+    try:
         if validation_patch_cache_enabled:
             cache_started = time.perf_counter()
             validation_patch_cache = build_static_validation_patch_cache(
@@ -1196,10 +837,6 @@ def main() -> None:
         scheduler = build_scheduler(optimizer, config["scheduler"])
         writer = SummaryWriter(log_dir=str(tensorboard_dir))
 
-        def persist_run_epoch_metrics(epoch_metrics: dict[str, float]) -> None:
-            all_epoch_rows.append({"fold": fold_index, **epoch_metrics})
-            save_csv(run_dir / "epoch_metrics.csv", all_epoch_rows)
-
         trainer = Trainer(
             model=model,
             loss_fn=loss_fn,
@@ -1226,20 +863,295 @@ def main() -> None:
             join_masks_config=join_masks_cfg,
             validation_config=validation_cfg,
             checkpointing_config=config["checkpointing"],
+            early_stopping_config=config["early_stopping"],
             target_weight_builder=target_weight_builder,
             soft_cldice_iterations=soft_cldice_iterations,
             default_soft_cldice_iterations=int(config["loss"]["iterations"]),
             validation_patch_cache=validation_patch_cache,
-            epoch_metrics_callback=persist_run_epoch_metrics,
+            epoch_metrics_callback=epoch_metrics_callback,
+            refit=refit,
         )
         fold_result = trainer.fit(
             None,
             epochs=int(config["train"]["epochs"]),
             train_loader_factory=make_train_loader_for_epoch,
         )
+    finally:
         if validation_patch_cache is not None:
+            validation_patch_cache.cleanup()
             atexit.unregister(validation_patch_cache.cleanup)
-        writer.close()
+        if writer is not None:
+            writer.close()
+    fold_result["num_train_patches"] = len(combined_train_patch_records)
+    fold_result["num_train_fives_patches"] = len(fives_patch_records)
+    fold_result["num_test_patches"] = len(test_patch_records)
+    fold_result["num_train_normal_patches"] = sum(
+        1 for record in combined_train_patch_records if record.scale_label == "normal"
+    )
+    fold_result["num_train_scaled_context_patches"] = sum(
+        1 for record in combined_train_patch_records if record.scale_label == "scaled_context"
+    )
+    fold_result["num_test_normal_patches"] = sum(
+        1 for record in test_patch_records if record.scale_label == "normal"
+    )
+    return fold_result
+
+
+def main() -> None:
+    args = parse_args()
+    resume_run = Path(args.resume_run).resolve() if args.resume_run else None
+    config_path = resume_run / "config.yaml" if resume_run else Path(args.config or "config.yaml")
+    if resume_run is not None and not config_path.is_file():
+        raise FileNotFoundError(f"Resume run has no saved config: {config_path}")
+    config = load_config(config_path)
+    training_date = datetime.now().astimezone().date().isoformat()
+
+    set_seed(int(config["train"]["seed"]))
+    device = resolve_device(str(config["train"].get("device", "auto")))
+
+    project_name = config["project"]["name"]
+    if args.run_dir:
+        run_dir = Path(args.run_dir).resolve()
+        run_dir.mkdir(parents=True, exist_ok=False)
+        config["paths"]["runs_dir"] = str(run_dir.parent)
+        config["paths"]["outputs_dir"] = str(run_dir / "outputs")
+    else:
+        runs_root = ensure_dir(Path(config["paths"]["runs_dir"]))
+        run_dir = resume_run if resume_run is not None else create_run_dir(runs_root, project_name)
+    outputs_root = ensure_dir(Path(config["paths"]["outputs_dir"]) / project_name)
+    logger = setup_logger("train", run_dir / "logs")
+    if resume_run is None:
+        save_yaml(
+            run_dir / "config.yaml",
+            config_for_persistence(config, training_date=training_date),
+        )
+    sharing_strategy = configure_torch_multiprocessing()
+    logger.info("Using device: %s", device)
+    logger.info("Run directory: %s", run_dir)
+    logger.info("Torch multiprocessing sharing strategy: %s", sharing_strategy)
+
+    segmentation_mode = str(config.get("segmentation", {}).get("mode", "binary")).lower()
+    join_masks_cfg = config.get("join_masks", {})
+    merge_join_masks = bool(join_masks_cfg.get("merge_with_loci", False))
+    inputs = prepare_training_inputs(config, logger)
+    original_records = inputs.original_records
+    fives_patch_records = inputs.fives_patch_records
+    soft_cldice_iterations = inputs.soft_cldice_iterations
+    iterations_csv = config["loss"].get("iterations_csv")
+    splits, split_mode, mask_dir = inputs.splits, inputs.split_mode, inputs.mask_dir
+    manifest_rows = split_manifest_rows(splits)
+    if resume_run is not None:
+        manifest_path = run_dir / "split_manifest.json"
+        if not manifest_path.is_file():
+            raise RuntimeError(f"Cannot resume without split manifest: {manifest_path}")
+        saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8")).get("splits", [])
+        if saved_manifest != manifest_rows:
+            raise RuntimeError("Saved split manifest does not match rediscovered data and recomputed splits.")
+    else:
+        save_csv(run_dir / "split_manifest.csv", manifest_rows)
+        save_json(run_dir / "split_manifest.json", {"splits": manifest_rows})
+    log_run_summary(
+        logger,
+        config,
+        device,
+        num_images=len(original_records),
+        split_mode=split_mode,
+        mask_dir=mask_dir,
+    )
+    if fives_patch_records:
+        logger.info(
+            "FIVES auxiliary training enabled | images=%s | patches_per_image=4 | total_patches=%s",
+            len({record.source_id for record in fives_patch_records}),
+            len(fives_patch_records),
+        )
+    if soft_cldice_iterations is not None:
+        logger.info(
+            "Per-image Soft-clDice iterations enabled | csv=%s | images=%s | "
+            "minimum=%s | maximum=%s",
+            iterations_csv,
+            len(soft_cldice_iterations),
+            min(soft_cldice_iterations.values()),
+            max(soft_cldice_iterations.values()),
+        )
+        if fives_patch_records:
+            logger.info(
+                "FIVES patches use the fixed fallback loss.iterations=%s.",
+                config["loss"]["iterations"],
+            )
+
+    fold_results = []
+    fold_test_results: list[dict] = []
+    checkpoint_test_results: list[dict] = []
+    checkpoint_comparison_summary: list[dict] = []
+    configured_checkpoint_specs = best_checkpoint_specs(config["checkpointing"])
+    include_last_checkpoint = bool(
+        config.get("test_evaluation", {}).get("include_last_checkpoint", False)
+    )
+    primary_checkpoint_name = str(
+        config["checkpointing"]["selections"][
+            config["checkpointing"]["primary"]
+        ]["filename"]
+    )
+    cross_fold_test_summary: dict | None = None
+    all_epoch_rows: list[dict[str, float]] = []
+    data_cfg = config["data"]
+    patching_cfg = {
+        **config["patching"],
+        "include_join_masks": merge_join_masks,
+    }
+    total_folds = len(splits)
+    completed_folds: list[int] = []
+    first_incomplete = 0
+    if resume_run is not None:
+        existing_fold_rows = read_csv_rows(run_dir / "fold_metrics.csv")
+        completed_folds = contiguous_completed_folds(existing_fold_rows, total_folds)
+        test_required = bool(config.get("test_evaluation", {}).get("enabled", True))
+        for completed_fold in completed_folds:
+            validate_completed_fold(
+                run_dir,
+                completed_fold,
+                test_required and bool(splits[completed_fold].test_sources),
+                [
+                    *[filename for filename, _, _, _ in configured_checkpoint_specs],
+                    *(["last.pt"] if include_last_checkpoint else []),
+                ],
+            )
+        first_incomplete = len(completed_folds)
+        removed = clean_incomplete_folds(run_dir, first_incomplete, total_folds)
+        # Preserve only completed-fold rows in run-level incremental artifacts.
+        save_csv(run_dir / "fold_metrics.csv", [row for row in existing_fold_rows if int(row["fold"]) < first_incomplete])
+        existing_epoch_rows = read_csv_rows(run_dir / "epoch_metrics.csv")
+        save_csv(run_dir / "epoch_metrics.csv", [row for row in existing_epoch_rows if int(row["fold"]) < first_incomplete])
+        comparison_path = run_dir / "test-evaluation" / "checkpoint_comparison.csv"
+        old_comparisons = read_csv_rows(comparison_path)
+        if old_comparisons:
+            save_csv(comparison_path, [row for row in old_comparisons if int(row["fold"]) < first_incomplete])
+        append_resume_history(run_dir, {
+            "first_incomplete_fold": first_incomplete,
+            "completed_folds": completed_folds,
+            "removed_partial_artifacts": removed,
+            "note": "Incomplete fold restarts at epoch 1 with current code and saved config.",
+        })
+    state_path = run_dir / "run_state.json"
+    previous_attempts = 0
+    if state_path.is_file():
+        previous_attempts = int(json.loads(state_path.read_text(encoding="utf-8")).get("attempt_count", 0))
+    attempt_count = previous_attempts + 1
+    atomic_json(state_path, {
+        "total_folds": total_folds, "completed_folds": completed_folds,
+        "active_fold": first_incomplete if first_incomplete < total_folds else None,
+        "attempt_count": attempt_count, "status": "running",
+    })
+
+    if resume_run is not None:
+        # Reconstruct aggregation state without changing completed fold artifacts.
+        for row in read_csv_rows(run_dir / "fold_metrics.csv"):
+            converted = {}
+            for key, value in row.items():
+                try:
+                    converted[key] = float(value) if key != "fold" and value != "" else (int(value) if key == "fold" else None)
+                except (TypeError, ValueError):
+                    converted[key] = value
+            fold_results.append(converted)
+        all_epoch_rows.extend(read_csv_rows(run_dir / "epoch_metrics.csv"))
+        for raw_row in read_csv_rows(run_dir / "test-evaluation" / "checkpoint_comparison.csv"):
+            row = dict(raw_row)
+            for key in ("fold", "selection_epoch", "num_test_images", "num_join_images"):
+                if row.get(key) not in (None, ""):
+                    row[key] = int(row[key])
+            for key, value in list(row.items()):
+                if (key == "selection_value" or key.startswith("mean_")) and value not in (None, ""):
+                    row[key] = float(value)
+            checkpoint_test_results.append(row)
+        for row in checkpoint_test_results:
+            if row.get("checkpoint_name") != primary_checkpoint_name:
+                continue
+            converted = {
+                key: value for key, value in row.items()
+                if key.startswith("mean_") or key in {
+                    "fold", "checkpoint", "output_dir", "threshold",
+                    "num_test_images", "num_join_images",
+                }
+            }
+            fold_test_results.append(converted)
+        if checkpoint_test_results:
+            checkpoint_comparison_summary = persist_checkpoint_test_comparison(
+                run_dir / "test-evaluation", checkpoint_test_results, total_folds,
+                persist_per_fold=False,
+            )
+        if fold_test_results and total_folds > 1:
+            cross_fold_test_summary = persist_cross_fold_test_summary(
+                run_dir / "test-evaluation", fold_test_results
+            )
+
+    cache_enabled = bool(data_cfg.get("train_patch_cache", {}).get("enabled", True))
+    static_iteration_cfg = config["loss"].get("static_patch_iterations", {})
+    compute_static_iterations = (
+        cache_enabled
+        and soft_cldice_iterations is None
+        and str(config["loss"]["name"]).lower() in SOFT_CLDICE_LOSS_NAMES
+        and bool(static_iteration_cfg.get("enabled", True))
+    )
+    static_cache = None
+    if cache_enabled and first_incomplete < total_folds:
+        training_source_ids = {
+            source_id for split in splits for source_id in split.train_sources
+        }
+        cache_originals = [
+            record for record in original_records
+            if record.source_id in training_source_ids
+        ]
+        static_cache = build_static_patch_cache(
+            cache_originals,
+            run_dir,
+            patching_cfg,
+            segmentation_mode=segmentation_mode,
+            merge_join_masks=merge_join_masks,
+            compute_soft_cldice_iterations=compute_static_iterations,
+            iteration_margin=int(static_iteration_cfg.get("margin_iterations", 10)),
+            iteration_round_up_to=int(static_iteration_cfg.get("round_up_to", 10)),
+        )
+        atexit.register(static_cache.cleanup)
+        iteration_values = [
+            record.soft_cldice_iterations for record in static_cache.records
+            if record.soft_cldice_iterations is not None
+        ]
+        logger.info(
+            "Static training cache ready | regions=%s | region_size=%sx%s | "
+            "sources=%s | soft_cldice_iterations=%s",
+            len(static_cache.records),
+            int(patching_cfg["patch_size"]) + int(patching_cfg["overlap"]),
+            int(patching_cfg["patch_size"]) + int(patching_cfg["overlap"]),
+            len(cache_originals),
+            (
+                f"{min(iteration_values)}-{max(iteration_values)}"
+                if iteration_values else "fixed-or-csv"
+            ),
+        )
+
+    for fold_index, split in enumerate(splits):
+        if fold_index in completed_folds:
+            logger.info("Skipping completed fold %s", fold_index)
+            continue
+        atomic_json(state_path, {
+            "total_folds": total_folds, "completed_folds": completed_folds,
+            "active_fold": fold_index, "attempt_count": attempt_count, "status": "running",
+        })
+        logger.info("Preparing fold %s", fold_index)
+        set_seed(int(config["train"]["seed"]) + fold_index)
+        fold_dir = ensure_dir(run_dir / f"fold_{fold_index}")
+        def persist_run_epoch_metrics(epoch_metrics: dict[str, float]) -> None:
+            all_epoch_rows.append({"fold": fold_index, **epoch_metrics})
+            save_csv(run_dir / "epoch_metrics.csv", all_epoch_rows)
+
+        fold_result = run_training_stage(
+            config, original_records, split, fold_dir, device, logger,
+            fives_patch_records=fives_patch_records,
+            soft_cldice_iterations=soft_cldice_iterations, static_cache=static_cache,
+            fold_index=fold_index, total_folds=total_folds,
+            epoch_metrics_callback=persist_run_epoch_metrics,
+        )
+        test_originals = [record for record in original_records if record.source_id in set(split.test_sources)]
         if test_originals and bool(config.get("test_evaluation", {}).get("enabled", True)):
             from src.inference.test_evaluation import run_test_evaluation
 
@@ -1296,18 +1208,6 @@ def main() -> None:
                     fold_index, selected_epoch, ", ".join(matching_names), evaluation_dir,
                 )
         fold_result["fold"] = fold_index
-        fold_result["num_train_patches"] = len(combined_train_patch_records)
-        fold_result["num_train_fives_patches"] = len(fives_patch_records)
-        fold_result["num_test_patches"] = len(test_patch_records)
-        fold_result["num_train_normal_patches"] = sum(
-            1 for record in combined_train_patch_records if record.scale_label == "normal"
-        )
-        fold_result["num_train_scaled_context_patches"] = sum(
-            1 for record in combined_train_patch_records if record.scale_label == "scaled_context"
-        )
-        fold_result["num_test_normal_patches"] = sum(
-            1 for record in test_patch_records if record.scale_label == "normal"
-        )
         fold_results.append(fold_result)
         save_csv(
             run_dir / "fold_metrics.csv",
@@ -1317,7 +1217,7 @@ def main() -> None:
         atomic_json(state_path, {
             "total_folds": total_folds, "completed_folds": completed_folds,
             "active_fold": None, "attempt_count": attempt_count,
-            "status": "complete" if len(completed_folds) == total_folds else "running",
+            "status": "running",
         })
 
     val_dice_per_image_mean, val_dice_per_image_std = _collect_optional_metric(

@@ -11,6 +11,25 @@ from src.utils.config import config_for_persistence, load_config, resolve_mask_d
 
 
 class ConfigTests(unittest.TestCase):
+    def test_early_stopping_validation_and_persistence(self) -> None:
+        from src.utils.config import normalize_early_stopping_config
+        self.assertFalse(normalize_early_stopping_config(None)["enabled"])
+        for overrides in ({"patience": 0}, {"patience": 1.5}, {"start_epoch": 0},
+                          {"mode": "auto"}, {"min_delta": -1}, {"min_delta": float("nan")},
+                          {"min_delta": float("inf")}, {"monitor": ""}, {"enabled": "true"}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                normalize_early_stopping_config(overrides)
+        raw = yaml.safe_load(Path("multiclass-config-segformer.yaml").read_text())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "config.yaml"
+            path.write_text(yaml.safe_dump(raw))
+            config = load_config(path)
+            self.assertEqual(config_for_persistence(config)["early_stopping"], config["early_stopping"])
+            raw["early_stopping"]["monitor"] = "missing_metric"
+            path.write_text(yaml.safe_dump(raw))
+            with self.assertRaisesRegex(ValueError, "early_stopping.monitor"):
+                load_config(path)
+
     def test_deeplabv3plus_config_is_exact_model_variant(self) -> None:
         base = yaml.safe_load(Path("multiclass-config.yaml").read_text(encoding="utf-8"))
         deeplab = yaml.safe_load(
@@ -71,7 +90,6 @@ class ConfigTests(unittest.TestCase):
         })
 
     def test_segformer_b3_config_is_exact_model_variant(self) -> None:
-        base = yaml.safe_load(Path("multiclass-config.yaml").read_text(encoding="utf-8"))
         segformer = yaml.safe_load(
             Path("multiclass-config-segformer.yaml").read_text(encoding="utf-8")
         )
@@ -92,8 +110,31 @@ class ConfigTests(unittest.TestCase):
                 "refine_full_channels": [32, 32],
             },
         })
-        base.pop("model")
-        self.assertEqual(segformer, base)
+        self.assertFalse(
+            segformer["checkpointing"]["explicit_epochs"]["enabled"]
+        )
+
+    def test_tracin_checkpoint_settings_are_compatible_across_model_configs(self) -> None:
+        filenames = (
+            "multiclass-config.yaml",
+            "multiclass-config-HRNet.yaml",
+            "multiclass-config-deeplabV3+.yaml",
+            "multiclass-config-segformer.yaml",
+        )
+        for filename in filenames:
+            with self.subTest(config=filename):
+                checkpointing = load_config(filename)["checkpointing"]
+                epochs = checkpointing["explicit_epochs"]["epochs"]
+                self.assertTrue(all(isinstance(epoch, int) and epoch > 0 for epoch in epochs))
+                self.assertEqual(epochs, sorted(set(epochs)))
+                self.assertIsInstance(checkpointing["explicit_epochs"]["enabled"], bool)
+                self.assertEqual(
+                    checkpointing["tracin_learning_rate"],
+                    {
+                        "group_name": "decoder",
+                        "timing": "used_during_epoch",
+                    },
+                )
 
     def test_evaluation_only_join_masks_are_retained_for_test_evaluation(self) -> None:
         config = load_config("multiclass-config.yaml")
@@ -123,9 +164,9 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertEqual(
             config["scheduler"]["monitor"],
-            "val_balanced",
+            "val_loss",
         )
-        self.assertEqual(config["scheduler"]["mode"], "max")
+        self.assertEqual(config["scheduler"]["mode"], "min")
         self.assertEqual(config["scheduler"]["threshold"], 0.001)
         self.assertEqual(config["scheduler"]["threshold_mode"], "abs")
         self.assertFalse(config["checkpointing"]["interval"]["enabled"])
@@ -139,9 +180,9 @@ class ConfigTests(unittest.TestCase):
             config["validation"]["full_image"]["composite_metrics"]["balanced"]
             ["weights"],
             {
-                "dice_loci_per_image": 0.5,
-                "dice_inoculum_per_image": 0.3,
-                "cldice_per_image": 0.2,
+                "dice_loci_per_image": 1 / 3,
+                "dice_inoculum_per_image": 1 / 3,
+                "cldice_per_image": 1 / 3,
             },
         )
         self.assertEqual(config["checkpointing"]["primary"], "balanced")
@@ -401,9 +442,20 @@ class ConfigTests(unittest.TestCase):
                     "background_only"
                 ]
                 self.assertTrue(background_config["enabled"])
-                percentage = background_config["percentage_of_foreground"]
+                percentage = background_config["percentage_of_background"]
                 self.assertGreaterEqual(percentage, 0.0)
                 self.assertLessEqual(percentage, 100.0)
+
+    def test_old_background_percentage_requires_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.yaml"
+            config_path.write_text(
+                "patching:\n  train:\n    background_only:\n"
+                "      percentage_of_foreground: 10\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "replaced by percentage_of_background"):
+                load_config(config_path)
 
     def test_background_patch_percentage_must_be_in_range(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -413,7 +465,7 @@ class ConfigTests(unittest.TestCase):
                 "  train:\n"
                 "    background_only:\n"
                 "      enabled: true\n"
-                "      percentage_of_foreground: 101\n",
+                "      percentage_of_background: 101\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "between 0 and 100"):

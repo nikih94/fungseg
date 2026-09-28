@@ -11,17 +11,14 @@ import torch
 from PIL import Image
 from tqdm.auto import tqdm
 
+from src.utils.io import load_rgb_image
 from src.data.dataset import compose_multiclass_mask
 from src.data.discovery import (
     discover_image_mask_pairs,
     discover_image_mask_sets,
     discovery_diagnostic_messages,
 )
-from src.data.folds import (
-    make_csv_train_val_test_split,
-    make_grouped_kfold_splits,
-    make_manual_train_val_split,
-)
+from src.data.training_setup import build_splits
 from src.inference.core import (
     predict_probabilities_on_image,
     probabilities_to_binary_mask,
@@ -93,34 +90,18 @@ def resolve_train_validation_records(
     config: dict, checkpoint_path: str | Path | None = None
 ) -> tuple[list[OriginalImageRecord], list[OriginalImageRecord]]:
     records = _discover_records(config)
-    source_ids = [record.source_id for record in records]
-    split_cfg = config.get("split", {})
-    mode = str(split_cfg.get("mode", "csv")).lower()
-    if mode == "csv":
-        split = make_csv_train_val_test_split(source_ids, split_cfg.get("csv_path", "data/image_splits.csv"))
-        train_sources, val_sources = split.train_sources, split.val_sources
-    elif mode == "train_val":
-        train_sources, val_sources = make_manual_train_val_split(
-            source_ids, split_cfg.get("val_source_ids", [])
-        )[0]
-    elif mode == "kfold":
+    splits, mode = build_splits(config, records)
+    fold_index = 0
+    if mode in {"kfold", "csv_kfold"}:
         if checkpoint_path is None:
             raise ValueError("A checkpoint path is required to resolve a k-fold train/validation split.")
         match = _FOLD_PATTERN.match(Path(checkpoint_path).parent.name)
         if match is None:
             raise ValueError("A k-fold checkpoint must be stored under a fold_<n> directory.")
-        folds = make_grouped_kfold_splits(
-            source_ids,
-            int(split_cfg.get("n_splits", 5)),
-            bool(split_cfg.get("shuffle", True)),
-            split_cfg.get("random_state"),
-        )
         fold_index = int(match.group(1))
-        if fold_index >= len(folds):
+        if fold_index >= len(splits):
             raise ValueError(f"Checkpoint fold index {fold_index} is outside the configured k-fold split.")
-        train_sources, val_sources = folds[fold_index]
-    else:
-        raise ValueError(f"Unsupported split mode '{mode}'. Expected csv, train_val, or kfold.")
+    train_sources, val_sources = splits[fold_index].train_sources, splits[fold_index].val_sources
     train_set, val_set = set(train_sources), set(val_sources)
     return (
         [record for record in records if record.source_id in train_set],
@@ -144,17 +125,17 @@ def _evaluate_records(
     overlays_dir = ensure_dir(output_dir / "overlays" / split_name)
     rows: list[dict] = []
     metric_names = (
-        ("dice_loci", "iou_loci", "precision_loci", "recall_loci", "dice_inoculum", "iou_inoculum",
-         "precision_inoculum", "recall_inoculum", "dice_macro_foreground", "iou_macro_foreground",
+        ("dice_loci", "iou_loci", "precision_loci", "recall_loci", "f1_loci", "dice_inoculum", "iou_inoculum",
+         "precision_inoculum", "recall_inoculum", "f1_inoculum", "dice_macro_foreground", "iou_macro_foreground",
+         "precision_macro_foreground", "recall_macro_foreground", "f1_macro_foreground",
          "cldice_loci", "overlap_pixels", "overlap_fraction",
          "join_pixels", "dice_join", "iou_join")
         if multiclass else
-        ("dice", "iou", "precision", "recall", "cldice", "predicted_foreground_fraction")
+        ("dice", "iou", "precision", "recall", "f1", "cldice", "predicted_foreground_fraction")
     )
     for record in tqdm(records, desc=f"{split_name.title()} evaluation"):
         probabilities = predictor(model, record.image_path, config, device)
-        with Image.open(record.image_path) as image:
-            image_array = np.array(image.convert("RGB"))
+        image_array = load_rgb_image(record.image_path)
         if multiclass:
             if not record.mask_paths:
                 raise ValueError("Multiclass records require named masks.")

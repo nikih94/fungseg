@@ -68,6 +68,7 @@ class TestEvaluationTests(unittest.TestCase):
 
             self.assertEqual(result["num_test_images"], 1)
             self.assertAlmostEqual(result["mean_dice"], 1.0)
+            self.assertAlmostEqual(result["mean_f1"], 1.0)
             self.assertTrue((output_dir / "masks" / "test_mask.png").is_file())
             self.assertTrue((output_dir / "overlays" / "test_overlay.png").is_file())
             for metric_name in (
@@ -75,6 +76,7 @@ class TestEvaluationTests(unittest.TestCase):
                 "iou",
                 "precision",
                 "recall",
+                "f1",
                 "cldice",
                 "predicted_foreground_fraction",
             ):
@@ -89,6 +91,10 @@ class TestEvaluationTests(unittest.TestCase):
             self.assertAlmostEqual(float(metric_rows[0]["cldice"]), 1.0)
             self.assertAlmostEqual(float(metric_rows[0]["predicted_foreground_fraction"]), 0.2)
             self.assertAlmostEqual(float(metric_rows[1]["dice"]), 1.0)
+            self.assertAlmostEqual(float(metric_rows[0]["f1"]), 1.0)
+            self.assertAlmostEqual(float(metric_rows[1]["f1"]), 1.0)
+            self.assertAlmostEqual(float(threshold_rows[0]["f1"]), 1.0)
+            self.assertEqual(float(threshold_rows[-1]["f1"]), 0.0)
             self.assertEqual(len(threshold_rows), 51)
             self.assertEqual(threshold_rows[0]["threshold"], "0.5")
             self.assertEqual(threshold_rows[-1]["threshold"], "1.0")

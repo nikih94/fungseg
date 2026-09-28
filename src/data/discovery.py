@@ -5,6 +5,16 @@ from pathlib import Path
 from PIL import Image
 
 
+def _unique_stems(paths) -> dict[str, Path]:
+    grouped: dict[str, list[Path]] = {}
+    for path in paths:
+        grouped.setdefault(path.stem, []).append(path)
+    duplicates = [f"{stem}: {', '.join(map(str, paths))}" for stem, paths in sorted(grouped.items()) if len(paths) > 1]
+    if duplicates:
+        raise ValueError("Ambiguous duplicate filename stems: " + "; ".join(duplicates))
+    return {stem: paths[0] for stem, paths in grouped.items()}
+
+
 def discover_image_mask_pairs(
     images_dir: str | Path,
     masks_dir: str | Path,
@@ -21,8 +31,8 @@ def discover_image_mask_pairs(
     ]
     mask_files = [path for path in sorted(masks_root.iterdir()) if path.is_file()]
 
-    image_map = {path.stem: path for path in image_files}
-    mask_map = {path.stem: path for path in mask_files}
+    image_map = _unique_stems(image_files)
+    mask_map = _unique_stems(mask_files)
 
     matched_stems = sorted(set(image_map) & set(mask_map))
     missing_masks = sorted(set(image_map) - set(mask_map))
@@ -51,13 +61,13 @@ def discover_image_mask_sets(
         path for path in sorted(images_root.iterdir())
         if path.is_file() and path.suffix.lower() in normalized_extensions
     ]
-    image_map = {path.stem: path for path in image_files}
+    image_map = _unique_stems(image_files)
     mask_maps = {
-        name: {path.stem: path for path in sorted(Path(directory).iterdir()) if path.is_file()}
+        name: _unique_stems(path for path in sorted(Path(directory).iterdir()) if path.is_file())
         for name, directory in mask_dirs.items()
     }
     optional_mask_maps = {
-        name: {path.stem: path for path in sorted(Path(directory).iterdir()) if path.is_file()}
+        name: _unique_stems(path for path in sorted(Path(directory).iterdir()) if path.is_file())
         for name, directory in (optional_mask_dirs or {}).items()
     }
     missing_masks = {

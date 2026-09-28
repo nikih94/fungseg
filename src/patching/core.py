@@ -369,10 +369,10 @@ def _background_only_config(phase_config: dict[str, Any]) -> tuple[bool, float]:
     if not isinstance(config, dict):
         raise ValueError("patching.train.background_only must be a mapping.")
     enabled = bool(config.get("enabled", False))
-    percentage = float(config.get("percentage_of_foreground", 0.0))
+    percentage = float(config.get("percentage_of_background", 0.0))
     if not 0.0 <= percentage <= 100.0:
         raise ValueError(
-            "patching.train.background_only.percentage_of_foreground must be "
+            "patching.train.background_only.percentage_of_background must be "
             "between 0 and 100."
         )
     return enabled, percentage
@@ -404,7 +404,7 @@ def _retain_source_patch_records(
     foreground_records = [
         record
         for record in candidates
-        if record.foreground_pixels >= min_foreground_pixels
+        if record.foreground_pixels > 0 and record.foreground_pixels >= min_foreground_pixels
     ]
     retained_foreground = _filter_contained_patch_records(
         foreground_records,
@@ -420,7 +420,7 @@ def _retain_source_patch_records(
             len(background_pool),
             max(
                 1,
-                int(math.ceil(len(retained_foreground) * percentage / 100.0)),
+                int(math.ceil(len(background_pool) * percentage / 100.0)),
             ),
         )
         if background_enabled and background_pool

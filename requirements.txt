@@ -1,4 +1,5 @@
 albumentations>=1.4.0
+captum>=0.9.0,<1.0.0
 ftfy>=6.1.1
 matplotlib>=3.8.0
 mmcv-lite>=2.0.0,<2.2.0

@@ -177,5 +177,51 @@ class SoftCLDiceIterationPipelineTests(unittest.TestCase):
                 map_training_iterations_to_sources(csv_path, [record])
 
 
+class SkeletonBoundaryRegressionTests(unittest.TestCase):
+    def test_reported_slab_and_score(self):
+        from src.data.soft_cldice_iterations import (
+            required_soft_skeleton_iterations, training_soft_skeleton_iterations,
+        )
+        from src.metrics.segmentation import soft_skeletonize
+        mask = np.zeros((64, 64), dtype=bool)
+        mask[:, :40] = True
+        target = torch.from_numpy(mask).float()[None, None]
+        pred = torch.zeros_like(target)
+        pred[:, :, :, 20:40] = 1
+        self.assertEqual(required_soft_skeleton_iterations(mask), 39)
+        count = training_soft_skeleton_iterations(mask, margin=10, round_up_to=10)
+        self.assertEqual(count, 50)
+        self.assertEqual(float(soft_skeletonize(target, 30).sum()), 0)
+        self.assertEqual(float(soft_skeletonize(target, count).sum()), 64)
+        score = soft_cldice_scores_from_probabilities(pred, target, iterations=count)
+        torch.testing.assert_close(score, soft_cldice_scores_from_probabilities(pred, target, iterations=128))
+        self.assertAlmostEqual(float(score), 0.03030303, places=7)
+
+    def test_all_small_masks_match_converged_production_skeleton(self):
+        from src.data.soft_cldice_iterations import required_soft_skeleton_iterations
+        from src.metrics.segmentation import soft_skeletonize
+        # Exhaust all 3x3 geometries: edges, corners, holes, empty and full masks.
+        for bits in range(512):
+            mask = np.array([(bits >> i) & 1 for i in range(9)], dtype=bool).reshape(3, 3)
+            count = required_soft_skeleton_iterations(mask)
+            target = torch.from_numpy(mask).float()[None, None]
+            with self.subTest(bits=bits):
+                torch.testing.assert_close(soft_skeletonize(target, count), soft_skeletonize(target, 8))
+        self.assertEqual(required_soft_skeleton_iterations(np.ones((5, 7))), 0)
+        self.assertEqual(required_soft_skeleton_iterations(np.zeros((5, 7))), 0)
+
+    def test_rotated_slabs_and_one_pixel_dimensions(self):
+        from src.data.soft_cldice_iterations import required_soft_skeleton_iterations
+        from src.metrics.segmentation import soft_skeletonize
+        mask = np.zeros((17, 23), dtype=bool)
+        mask[:, :13] = True
+        fixtures = [np.rot90(mask, k).copy() for k in range(4)]
+        fixtures += [np.array([[1, 1, 1, 0]], dtype=bool), np.array([[1], [1], [0]], dtype=bool)]
+        for mask in fixtures:
+            count = required_soft_skeleton_iterations(mask)
+            target = torch.from_numpy(mask).float()[None, None]
+            torch.testing.assert_close(soft_skeletonize(target, count), soft_skeletonize(target, sum(mask.shape)))
+
+
 if __name__ == "__main__":
     unittest.main()

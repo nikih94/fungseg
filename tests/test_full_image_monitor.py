@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import json
 import csv
 import tempfile
 import unittest
@@ -13,13 +14,18 @@ from PIL import Image
 
 import src.metrics.segmentation as segmentation_metrics
 from src.data.patch_cache import build_static_validation_patch_cache
-from src.engine.trainer import Trainer
+from src.engine.trainer import Trainer, best_checkpoint_specs
+from src.losses.factory import build_loss
 from src.metrics.segmentation import multiclass_metrics_from_masks
 from src.patching import OriginalImageRecord
 from src.schedulers.factory import build_scheduler
 from src.train import (
     build_full_image_validation_patching_config,
     select_full_image_validation_records,
+)
+from src.utils.checkpoint import (
+    make_tracin_checkpoint_load_func,
+    save_checkpoint,
 )
 from src.utils.config import load_config
 
@@ -183,6 +189,87 @@ class _StubTrainer(Trainer):
 
 
 class FullImageMonitorTests(unittest.TestCase):
+    def test_segformer_adaptive_validation_matches_training_loss_in_one_pass(self) -> None:
+        config = load_config("multiclass-config-segformer.yaml")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = np.zeros((8, 8), dtype=np.uint8)
+            target[:4, 4:] = 2
+            target[4:, :4] = 1
+            target[4:, 4:6] = 1
+            target[4:, 6:] = 2
+            image = np.random.default_rng(42).integers(0, 4, (8, 8, 3), dtype=np.uint8)
+            paths = [root / name for name in ("image.png", "loci.png", "inoculum.png")]
+            arrays = (image, (target == 1).astype(np.uint8) * 255,
+                      (target == 2).astype(np.uint8) * 255)
+            for path, array in zip(paths, arrays):
+                Image.fromarray(array).save(path)
+            record = OriginalImageRecord(
+                "image", paths[0], paths[1], 8, 8,
+                {"loci": paths[1], "inoculum": paths[2]},
+            )
+            geometry = {"patch_size": 4, "stride": 2, "mask_threshold": 127}
+            cache = build_static_validation_patch_cache(
+                [record], root, geometry, segmentation_mode="multiclass",
+                merge_join_masks=False, compute_soft_cldice_iterations=True,
+                iteration_margin=10, iteration_round_up_to=10,
+            )
+            self.addCleanup(cache.cleanup)
+            trainer = Trainer.__new__(Trainer)
+            trainer.loss_fn = build_loss(config["loss"])
+            trainer.device = torch.device("cpu")
+            trainer.data_config = geometry
+            trainer.val_patch_transforms = self._raw_transform
+            trainer.val_original_records = [record]
+            trainer.validation_patch_cache = cache
+            trainer.segmentation_mode = "multiclass"
+            trainer.class_names = config["segmentation"]["classes"]
+            trainer.use_amp = trainer.use_tqdm = False
+            trainer.soft_cldice_foreground_only = True
+            trainer.composite_metrics = config["validation"]["full_image"]["composite_metrics"]
+
+            # Compare against the ordinary training-loss entrypoint per patch.
+            expected_losses = []
+            for patch_record in cache.records_for_source("image"):
+                if patch_record.loss_target_index is None:
+                    continue
+                x, y = patch_record.x, patch_record.y
+                logits = torch.from_numpy(image[y:y+4, x:x+4].copy()).permute(2, 0, 1).float()[None]
+                targets = torch.from_numpy(target[y:y+4, x:x+4].copy()).long()[None]
+                expected_losses.append(trainer.loss_fn(
+                    logits, targets,
+                    soft_cldice_iterations=torch.tensor([patch_record.soft_cldice_iterations]),
+                ).item())
+            self.assertEqual(len(expected_losses), 4)
+            for batch_size in (1, 8):
+                with self.subTest(batch_size=batch_size):
+                    trainer.model = _BatchRecordingIdentity()
+                    trainer.full_image_batch_size = batch_size
+                    metrics = trainer._evaluate_full_images(epoch=1, epochs=1)
+                    self.assertEqual(sum(trainer.model.batch_sizes), 9)
+                    self.assertEqual(metrics["val_loss_patch_count"], 4)
+                    self.assertAlmostEqual(metrics["val_loss"], np.mean(expected_losses), places=6)
+                    self.assertIn("val_focal", metrics)
+                    self.assertIn("val_weighted_focal", metrics)
+                    self.assertIn("val_loci_tversky_loss", metrics)
+                    self.assertGreater(metrics["val_weighted_loci_tversky_loss"], 0.0)
+                    self.assertEqual(metrics["val_cross_entropy"], 0.0)
+                    self.assertAlmostEqual(metrics["val_loss"], sum(
+                        metrics[key] for key in (
+                            "val_weighted_cross_entropy", "val_weighted_focal",
+                            "val_weighted_loci_dice_loss", "val_weighted_inoculum_dice_loss",
+                            "val_weighted_loci_soft_cldice_loss",
+                            "val_weighted_loci_tversky_loss",
+                        )
+                    ), places=6)
+                    for patch_type in ("background_only", "inoculum_only", "loci_only", "loci_and_inoculum"):
+                        self.assertAlmostEqual(metrics[f"val_patch_fraction_{patch_type}"], 0.25)
+                    self.assertAlmostEqual(
+                        metrics["val_balanced"],
+                        sum(weight * metrics[f"val_{name}"] for name, weight in
+                            config["validation"]["full_image"]["composite_metrics"]["balanced"]["weights"].items()),
+                    )
+
     @staticmethod
     def _raw_transform(
         *, image: np.ndarray, mask: np.ndarray | None = None
@@ -326,6 +413,18 @@ class FullImageMonitorTests(unittest.TestCase):
             metrics["val_dice_macro_foreground_per_image"],
             expected["dice_macro_foreground"],
         )
+        for metric_name in (
+            "iou_loci",
+            "iou_inoculum",
+            "precision_loci",
+            "precision_inoculum",
+            "recall_loci",
+            "recall_inoculum",
+        ):
+            self.assertAlmostEqual(
+                metrics[f"val_{metric_name}_per_image"],
+                expected[metric_name],
+            )
         expected_cldice = expected["cldice_loci"]
         self.assertAlmostEqual(metrics["val_cldice_loci_per_image"], expected_cldice)
         self.assertAlmostEqual(
@@ -577,9 +676,16 @@ class FullImageMonitorTests(unittest.TestCase):
                 self.assertGreater(
                     config["validation"]["full_image"]["batch_size"], 0
                 )
-                self.assertEqual(config["scheduler"]["mode"], "max")
-                self.assertEqual(primary["monitor"], scheduler_monitor)
-                self.assertEqual(primary["mode"], "max")
+                available = {"val_loss", "val_dice_per_image", "val_iou_per_image",
+                             "val_cldice_per_image", "val_cldice_loci_per_image"}
+                available.update(f"val_{name}" for name in
+                                 config["validation"]["full_image"]["composite_metrics"])
+                self.assertIn(scheduler_monitor, available)
+                self.assertIn(primary["monitor"], available)
+                self.assertEqual(config["scheduler"]["mode"],
+                                 "min" if scheduler_monitor == "val_loss" else "max")
+                self.assertEqual(primary["mode"],
+                                 "min" if primary["monitor"] == "val_loss" else "max")
                 self.assertEqual(
                     config["validation"]["full_image"]["loss"]["patch_selection"],
                     "non_overlapping",
@@ -593,6 +699,138 @@ class FullImageMonitorTests(unittest.TestCase):
 
 
 class TrainerLifecycleRegressionTests(unittest.TestCase):
+    def test_checkpoint_selections_are_independent_of_loss_scheduler(self) -> None:
+        config = load_config("multiclass-config-segformer.yaml")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trainer = _StubTrainer(
+                Path(tmpdir), scores=[0.9, 0.5, 0.4],
+                validation_metrics=[{"val_loss": loss, "val_balanced": score}
+                                    for loss, score in ((0.8, 0.9), (0.1, 0.5), (0.5, 0.4))],
+            )
+            checkpointing = config["checkpointing"]
+            checkpointing["selections"]["val_loss"]["enabled"] = True
+            trainer.checkpoint_learning_rate_config = checkpointing["tracin_learning_rate"]
+            trainer.checkpoint_specs = best_checkpoint_specs(checkpointing)
+            primary = checkpointing["selections"][checkpointing["primary"]]
+            trainer.monitor, trainer.monitor_mode = primary["monitor"], primary["mode"]
+            trainer.save_last_checkpoint = checkpointing["save_last"]
+            trainer.best_interval_checkpoint_enabled = checkpointing["interval"]["enabled"]
+            explicit = checkpointing["explicit_epochs"]
+            trainer.explicit_checkpoint_epochs = set(explicit["epochs"]) if explicit["enabled"] else set()
+            trainer.scheduler_monitor = config["scheduler"]["monitor"]
+            trainer.optimizer.param_groups[0]["group_name"] = "encoder"
+            trainer.optimizer.add_param_group({
+                "params": [torch.nn.Parameter(torch.tensor(1.0))], "group_name": "decoder",
+            })
+            trainer.scheduler = build_scheduler(trainer.optimizer, config["scheduler"])
+            trainer.fit([object()], epochs=3)
+            self.assertEqual(trainer.scheduler.best, 0.1)
+            self.assertEqual(
+                {path.name: torch.load(path, map_location="cpu")["epoch"]
+                 for path in Path(tmpdir).glob("*.pt")},
+                {"best_balanced.pt": 1, "best_val_loss.pt": 2,
+                 **{f"epoch_{epoch:03d}.pt": epoch
+                    for epoch in trainer.explicit_checkpoint_epochs if epoch <= 3}},
+            )
+
+    def test_early_stopping_warmup_delta_and_final_artifacts(self) -> None:
+        # A pre-warmup high score is ignored by stopping. Small gains save
+        # checkpoints without resetting patience; the loss scheduler keeps improving.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            scores = [0.9, 0.5, 0.505, 0.506, 0.7]
+            trainer = _StubTrainer(folder, scores=scores,
+                validation_metrics=[{"val_balanced": score, "val_loss": 1 / (i + 1)}
+                                    for i, score in enumerate(scores)])
+            trainer.monitor = "val_balanced"
+            trainer.checkpoint_specs = [("best_balanced.pt", "val_balanced", "max", "global_best")]
+            trainer.early_stopping_config = {
+                "enabled": True, "monitor": "balanced", "mode": "max",
+                "patience": 2, "min_delta": 0.01, "start_epoch": 2,
+            }
+            trainer.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(trainer.optimizer)
+            result = trainer.fit([object()], epochs=5)
+            self.assertEqual(len(result["history"]), 4)
+            self.assertEqual(trainer.scheduler.best, 0.25)
+            self.assertEqual(torch.load(folder / "last.pt", weights_only=False)["epoch"], 4)
+            self.assertEqual(torch.load(folder / "best_balanced.pt", weights_only=False)["epoch"], 1)
+            state = json.loads((folder / "metrics.json").read_text())["early_stopping"]
+            self.assertEqual(state["stopped_epoch"], 4)
+            self.assertEqual(state["best_epoch"], 2)
+            self.assertEqual(state["bad_epochs"], 2)
+
+    def test_early_stopping_resets_patience_and_keeps_smaller_checkpoint_gains(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scores = [0.5, 0.505, 0.52, 0.525, 0.526, 0.8]
+            trainer = _StubTrainer(Path(tmpdir), scores=scores)
+            trainer.early_stopping_config = {
+                "enabled": True, "monitor": trainer.monitor, "patience": 2,
+                "min_delta": 0.01, "start_epoch": 1,
+            }
+            result = trainer.fit([object()], epochs=6)
+            self.assertEqual(len(result["history"]), 5)
+            self.assertEqual(trainer.early_stopping_state["best_epoch"], 3)
+            self.assertEqual(result["best_epoch"], 5)
+            self.assertEqual(torch.load(Path(tmpdir) / "best_current.pt", weights_only=False)["epoch"], 5)
+
+    def test_early_stopping_min_mode_delayed_validation_and_disabled(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as tmpdir:
+                trainer = _StubTrainer(Path(tmpdir), scores=[0.1] * 7)
+                trainer.validation_start_epoch = 3
+                trainer.early_stopping_config = {
+                    "enabled": enabled, "monitor": "val_loss", "mode": "min",
+                    "patience": 2, "start_epoch": 1, "min_delta": 0.0,
+                }
+                result = trainer.fit([object()], epochs=7)
+                self.assertEqual(len(result["history"]), 5 if enabled else 7)
+                self.assertEqual(trainer.early_stopping_state["best_epoch"], 3 if enabled else None)
+
+    def test_fold_metric_artifact_is_concise_and_ordered(self) -> None:
+        row = Trainer._fold_metric_row({
+            "epoch": 3,
+            "train_loss": 1.0,
+            "train_cross_entropy": 0.8,
+            "train_weighted_loci_dice_loss": 0.2,
+            "train_dice_per_patch": 0.7,
+            "train_patch_fraction_loci_only": 0.5,
+            "val_loss": 0.9,
+            "val_cross_entropy": 0.6,
+            "val_weighted_loci_dice_loss": 0.3,
+            "val_patch_fraction_loci_only": 0.4,
+            "val_balanced": 0.75,
+            "val_dice_loci_per_image": 0.8,
+            "val_dice_inoculum_per_image": 0.7,
+            "val_iou_loci_per_image": 0.65,
+            "val_precision_loci_per_image": 0.9,
+            "val_recall_loci_per_image": 0.6,
+            "val_loss_patch_count": 12,
+            "decoder_lr": 1.0e-4,
+            "train_duration_seconds": 30.0,
+            "validation_duration_seconds": 4.0,
+        })
+
+        self.assertEqual(list(row), [
+            "epoch",
+            "decoder_lr",
+            "train_loss",
+            "train_cross_entropy",
+            "train_weighted_loci_dice_loss",
+            "val_loss",
+            "val_cross_entropy",
+            "val_weighted_loci_dice_loss",
+            "val_balanced",
+            "val_dice_loci_per_image",
+            "val_dice_inoculum_per_image",
+            "val_iou_loci_per_image",
+            "val_precision_loci_per_image",
+            "val_recall_loci_per_image",
+            "train_patch_fraction_loci_only",
+            "val_patch_fraction_loci_only",
+            "train_duration_seconds",
+            "validation_duration_seconds",
+        ])
+
     def test_epoch_artifacts_and_callback_are_refreshed_during_fit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             fold_dir = Path(tmpdir)
@@ -714,6 +952,38 @@ class TrainerLifecycleRegressionTests(unittest.TestCase):
             set(checkpoints),
         )
 
+
+    def test_explicit_epoch_checkpoints_are_immutable_and_manifested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fold_dir = Path(tmpdir)
+            trainer = _StubTrainer(fold_dir, scores=[0.9, 0.5, 0.4])
+            trainer.explicit_checkpoint_epochs = {1, 3}
+
+            trainer.fit([object()], epochs=3)
+
+            explicit_paths = sorted(fold_dir.glob("epoch_*.pt"))
+            explicit_epochs = [
+                int(torch.load(path, map_location="cpu")["epoch"])
+                for path in explicit_paths
+            ]
+            with (fold_dir / "checkpoint_manifest.csv").open(
+                newline="", encoding="utf-8"
+            ) as handle:
+                manifest_rows = list(csv.DictReader(handle))
+
+        self.assertEqual(
+            [path.name for path in explicit_paths],
+            ["epoch_001.pt", "epoch_003.pt"],
+        )
+        self.assertEqual(explicit_epochs, [1, 3])
+        self.assertEqual(
+            {
+                row["checkpoint"]
+                for row in manifest_rows
+                if row["reason"] == "explicit_epoch"
+            },
+            {"epoch_001.pt", "epoch_003.pt"},
+        )
     def test_each_best_checkpoint_tracks_its_own_monitor(self) -> None:
         validation_metrics = [
             {
@@ -780,6 +1050,65 @@ class TrainerLifecycleRegressionTests(unittest.TestCase):
             payload["optimizer_state_dict"]["param_groups"][0]["lr"],
             0.05,
         )
+        self.assertEqual(
+            payload["learning_rate_metadata"],
+            {
+                "schema_version": 1,
+                "used_during_epoch": {"default": 0.1},
+                "after_scheduler_step": {"default": 0.05},
+                "tracin_learning_rates": {
+                    "timing": "used_during_epoch",
+                    "values_by_group": {"default": 0.1},
+                    "default_group_name": "default",
+                    "default_value": 0.1,
+                },
+            },
+        )
+
+    def test_tracin_loader_selects_encoder_and_decoder_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            checkpoint_path = Path(tmpdir) / "checkpoint.pt"
+            model = torch.nn.Sequential(
+                torch.nn.Linear(1, 2),
+                torch.nn.Linear(2, 1),
+            )
+            optimizer = torch.optim.SGD([
+                {
+                    "params": model[0].parameters(),
+                    "lr": 0.01,
+                    "group_name": "encoder",
+                },
+                {
+                    "params": model[1].parameters(),
+                    "lr": 0.1,
+                    "group_name": "decoder",
+                },
+            ])
+            save_checkpoint(
+                checkpoint_path,
+                model,
+                optimizer,
+                scheduler=None,
+                epoch=1,
+                metrics={"encoder_lr": 0.02, "decoder_lr": 0.2},
+                config={},
+                learning_rate_config={
+                    "group_name": "decoder",
+                    "timing": "used_during_epoch",
+                },
+            )
+            restored = torch.nn.Sequential(
+                torch.nn.Linear(1, 2),
+                torch.nn.Linear(2, 1),
+            )
+
+            default_loader = make_tracin_checkpoint_load_func()
+            encoder_loader = make_tracin_checkpoint_load_func("encoder")
+            decoder_loader = make_tracin_checkpoint_load_func("decoder")
+
+            self.assertEqual(default_loader(restored, checkpoint_path), 0.2)
+            self.assertEqual(encoder_loader(restored, checkpoint_path), 0.02)
+            self.assertEqual(decoder_loader(restored, checkpoint_path), 0.2)
 
     def test_fit_rejects_non_finite_metrics_before_checkpointing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

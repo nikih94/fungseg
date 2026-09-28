@@ -11,6 +11,7 @@ from src.losses.combined import MulticlassCEDiceLociCLDiceLoss
 from src.losses.factory import build_loss
 from src.metrics.segmentation import (
     cldice_score_from_masks,
+    f1_score_from_masks,
     hard_skeletonize_masks,
     multiclass_metrics_from_masks,
     precision_score_from_masks,
@@ -141,6 +142,47 @@ class MetricAndLossRegressionTests(unittest.TestCase):
         self.assertEqual(precision_score_from_masks(empty, empty), 1.0)
         self.assertEqual(recall_score_from_masks(empty, empty), 1.0)
 
+    def test_f1_confusion_counts_and_empty_masks(self) -> None:
+        prediction = torch.tensor([[1., 1., 0., 0., 0., 0.]])
+        target = torch.tensor([[1., 0., 1., 1., 0., 0.]])
+        self.assertAlmostEqual(precision_score_from_masks(prediction, target), 0.5)
+        self.assertAlmostEqual(recall_score_from_masks(prediction, target), 1 / 3)
+        self.assertAlmostEqual(f1_score_from_masks(prediction, target), 0.4)
+        empty = torch.zeros_like(target)
+        self.assertEqual(f1_score_from_masks(empty, target), 0.0)
+        self.assertEqual(f1_score_from_masks(prediction, empty), 0.0)
+        self.assertEqual(f1_score_from_masks(empty, empty), 1.0)
+        self.assertEqual(f1_score_from_masks(target, target), 1.0)
+        # Image means must not pool all pixels across a batch.
+        self.assertAlmostEqual(f1_score_from_masks(
+            torch.stack((prediction, empty)), torch.stack((target, empty))
+        ), 0.7)
+
+    def test_multiclass_full_image_macro_classification_metrics(self) -> None:
+        prediction = torch.tensor([[1, 1, 0, 2, 0, 0]])
+        target = torch.tensor([[1, 2, 1, 2, 2, 0]])
+        metrics = multiclass_metrics_from_masks(prediction, target, include_cldice=False)
+        self.assertAlmostEqual(metrics["precision_loci"], 0.5)
+        self.assertAlmostEqual(metrics["recall_loci"], 0.5)
+        self.assertAlmostEqual(metrics["f1_loci"], 0.5)
+        self.assertAlmostEqual(metrics["precision_inoculum"], 1.0)
+        self.assertAlmostEqual(metrics["recall_inoculum"], 1 / 3)
+        self.assertAlmostEqual(metrics["f1_inoculum"], 0.5)
+        self.assertAlmostEqual(metrics["precision_macro_foreground"], 0.75)
+        self.assertAlmostEqual(metrics["recall_macro_foreground"], (0.5 + 1 / 3) / 2)
+        self.assertAlmostEqual(metrics["f1_macro_foreground"], 0.5)
+        # An absent class is excluded; all-empty images retain the score one.
+        empty = torch.zeros_like(target)
+        missed = multiclass_metrics_from_masks(empty, (target == 1).long(), include_cldice=False)
+        for metric in ("precision", "recall", "f1"):
+            self.assertEqual(missed[f"{metric}_macro_foreground"], 0.0)
+        batched = multiclass_metrics_from_masks(
+            torch.stack((prediction, empty)), torch.stack((target, empty)), include_cldice=False
+        )
+        for metric in ("precision", "recall", "f1"):
+            self.assertAlmostEqual(batched[f"{metric}_macro_foreground"],
+                                   (metrics[f"{metric}_macro_foreground"] + 1) / 2)
+
     def test_bce_dice_factory_honors_smooth(self) -> None:
         loss = build_loss({"name": "bce_dice", "smooth": 7.0})
         self.assertEqual(loss.smooth, 7.0)
@@ -151,7 +193,7 @@ class MetricAndLossRegressionTests(unittest.TestCase):
             "paths": {},
             "model": {"name": "unetplusplus_resnet34"},
             "scheduler": {"name": "none"},
-            "split": {"mode": "train_val"},
+            "split": {"mode": "csv"},
         }
         cldice_config = {
             **base,

@@ -51,7 +51,7 @@ patching:
       max_fraction_of_patch: 0.5
     background_only:
       enabled: true
-      percentage_of_foreground: 10.0
+      percentage_of_background: 10.0
     scaled_context:
       enabled: false
       probability: 0.4
@@ -83,9 +83,9 @@ validation:
     composite_metrics:
       balanced:
         weights:
-          dice_loci_per_image: 0.5
-          dice_inoculum_per_image: 0.3
-          cldice_per_image: 0.2
+          dice_loci_per_image: 0.3333333333333333
+          dice_inoculum_per_image: 0.3333333333333333
+          cldice_per_image: 0.3333333333333333
     soft_cldice_foreground_only: true
 
 
@@ -130,7 +130,6 @@ cv:
 split:
   mode: csv #csv_kfold #csv #
   csv_path: data/image_splits.csv
-  val_source_ids: []
 
 model:
   name: deeplabv3plus_resnet50
@@ -141,6 +140,12 @@ model:
 
 loss:
   name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: adaptive # adaptive or fixed; both weight tables remain available
+  fixed_weights:
+    cross_entropy: 0.25
+    dice_loci: 0.25
+    dice_inoculum: 0.25
+    loci_cldice: 0.25
   patch_type_weights:
     background_only:
       cross_entropy: 1.0
@@ -179,7 +184,7 @@ optimizer:
 
 scheduler:
   name: reduce_on_plateau
-  mode: max
+  mode: min
   factor: 0.5
   patience: 6
   threshold: 0.001
@@ -187,9 +192,17 @@ scheduler:
   min_lr:
     encoder: 1.0e-7
     decoder: 1.0e-6
-  monitor: val_balanced
+  monitor: val_loss
 
 
+
+early_stopping:
+  enabled: true
+  monitor: balanced
+  mode: max
+  patience: 8
+  min_delta: 0.001
+  start_epoch: 8
 
 checkpointing:
   primary: balanced
@@ -197,6 +210,12 @@ checkpointing:
   interval:
     enabled: false
     interval_epochs: 10
+  explicit_epochs:
+    enabled: false
+    epochs: [1, 2, 3, 5, 8, 12, 17, 25, 32, 40, 50]
+  tracin_learning_rate:
+    group_name: decoder
+    timing: used_during_epoch
   selections:
     balanced:
       enabled: true

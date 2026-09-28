@@ -8,7 +8,9 @@ Images and masks are matched by filename stem. Binary mode creates one mask path
 
 Each source becomes an `OriginalImageRecord` containing its source ID, paths, width, and height. Uncached workflows use `PatchRecord`. Cached training adds immutable `StaticPatchRecord` entries for larger source regions and epoch-specific `CachedTrainingCropRecord` entries for final model crops. Every form retains source identity so splits remain image-level.
 
-For cache-enabled Soft-clDice training with `iterations_csv: null`, each static region stores the exact crisp-target iteration requirement plus `loss.static_patch_iterations.margin_iterations`, rounded upward to `round_up_to`. Multiclass calculation uses effective class-1 loci after optional join merging and inoculum precedence. The static value conservatively covers every final crop selected from that region. A configured CSV explicitly overrides these values with the existing per-source mapping. `loss.iterations` remains the fallback for FIVES, uncached training, or disabled automatic calculation. Batches continue grouping equal counts.
+For cache-enabled Soft-clDice training with `iterations_csv: null`, automatic counts measure taxicab distance to background inside the target, matching production pooling without artificial exterior background. The helper returns the maximum distance minus one; empty and all-foreground masks need zero additional target erosions (the latter has a stationary empty soft skeleton). Add `loss.static_patch_iterations.margin_iterations` and round upward to `round_up_to`. These are target bounds; the margin is not a proof of soft-prediction convergence.
+
+Region counts remain diagnostic metadata. Removing background outside a crop can increase its required depth, so epoch planning recomputes from each final crop and the dataset recomputes again after augmentation/resizing, using the exact target passed to the loss. Multiclass calculation uses effective class-1 loci after optional join merging and inoculum precedence. Cached validation retains counts for unresized disjoint loss patches and recomputes after target resizing. TracIn applies the same boundary convention and margin/rounding to its selected patches. A configured CSV explicitly overrides automatic values; old CSVs are not silently regenerated, and source counts cannot guarantee arbitrary crop/augmentation bounds. `loss.iterations` remains the fallback for FIVES, uncached training, or disabled automatic calculation. Batches continue grouping equal counts.
 
 ## Deterministic patch geometry
 
@@ -38,11 +40,11 @@ Image context uses the configured `patching.image_resampling`. Mask context is b
 
 A mask pixel is foreground when it is greater than `mask_threshold`. For cached training, the epoch crop is selected first and foreground is counted only inside that final model-sized crop; foreground elsewhere in the static region cannot retain it. A candidate is kept when its final-crop count reaches `min_foreground_pixels`. In multiclass mode, the count is computed from the union of loci and inoculum foreground masks, plus join-mask foreground when `join_masks.merge_with_loci` is enabled. Missing optional join masks contribute no pixels.
 
-`patching.train.background_only` can add a deterministic sample of strictly background-only candidates after foreground and containment filtering. For each source image, `percentage_of_foreground` is applied to that source's retained valid-foreground count and rounded up to the next whole patch. When the feature is enabled and the source has any zero-foreground candidate, the quota is at least one even when the percentage calculation is zero or the source has no retained foreground; it remains capped by the available background candidates. Patches with a nonzero foreground count below `min_foreground_pixels` are still discarded rather than treated as background-only. Selection is reproducible from `train.seed`, the epoch, and the source ID, and records retain deterministic grid order.
+`patching.train.background_only` can add a deterministic sample of strictly background-only candidates after foreground and containment filtering. For each source image, `percentage_of_background` is applied to that source's strictly background-only candidate count and rounded up to the next whole patch. When the feature is enabled and the source has any zero-foreground candidate, the quota is at least one even when the percentage calculation is zero or the source has no retained foreground; it remains capped by the available background candidates. Patches with a nonzero foreground count below `min_foreground_pixels` are still discarded rather than treated as background-only. Selection is reproducible from `train.seed`, the epoch, and the source ID, and records retain deterministic grid order.
 
 This quota is training-only and has no effect when `filter_empty_patches: false`. It does not change full-image validation, test evaluation, or inference.
 
-Training and test diagnostic records use `patching.filter_empty_patches`. Full-image validation and test evaluation build their own unfiltered deterministic grid, so they include background-only regions. Validation reports stitched Dice/IoU and Zhang hard-clDice. Each immutable target skeleton is cached for the fold, and each stitched prediction is skeletonized once per source and validation epoch for reuse across hard-clDice-based monitors; training batches do not compute hard-clDice. It also reports `val_loss` over every strict non-overlapping loss patch, including background-only patches; `min_foreground_pixels` is not consulted. Each loss call is multiplied by its selected-patch count before epoch aggregation, so an inference batch containing fewer loss positions cannot receive equal weight to a fuller one. With `validation.full_image.soft_cldice_foreground_only`, only target-foreground samples enter the soft-clDice term; CE and Dice retain every selected loss patch. The same forward-pass logits feed loss and stitching.
+Training and test diagnostic records use `patching.filter_empty_patches`. Full-image validation and test evaluation build their own unfiltered deterministic grid, so they include background-only regions. Validation reports stitched Dice/IoU and Zhang hard-clDice. Each immutable target skeleton is cached for the fold, and each stitched prediction is skeletonized once per source and validation epoch for reuse across hard-clDice-based monitors; training batches do not compute hard-clDice. It also reports `val_loss` over every strict non-overlapping loss patch, including background-only patches; `min_foreground_pixels` is not consulted. Each loss call is multiplied by its selected-patch count before epoch aggregation, so an inference batch containing fewer loss positions cannot receive equal weight to a fuller one. For adaptive multiclass loss, training and validation apply the same patch-type coefficients: CE includes every loss patch, class Dice includes targets containing that class, and loci soft-clDice includes loci-bearing targets. The validation foreground-only mask preserves this adaptive formula; fixed weighting ignores that mask and retains all components. The same forward-pass logits feed loss and stitching.
 
 ## Phase behavior
 
@@ -54,10 +56,25 @@ Training and test diagnostic records use `patching.filter_empty_patches`. Full-i
 | cached full-image validation | half-stride RGB stitching grid; strict `patch_size` loss subset | not applicable | not applicable | no | no | no |
 | test evaluation | deterministic; `patching.patch_size // 2` | not applicable | not applicable | no | no | no |
 | inference | deterministic; `patching.stride` | not applicable | not applicable | no | no | no |
+| post-training TracIn | strict `patch_size` grid; residual edges omitted | not applicable | not applicable | stratified by target category | no | configured fixed category quotas |
 
 When `data.train_patch_cache.enabled` is true, training builds one atomic run-level uint8 memmap cache before the first fold. It contains the union of sources that appear in any fold training set, while each fold exposes only its own source IDs. RGB and applicable masks are stored separately so identical local coordinates are applied before multiclass composition. Epoch planning reads only cached masks for randomization, foreground filtering, and per-source background selection. The cache is reused by every epoch and fold, then removed after the run.
 
 When `validation.full_image.patch_cache.enabled` is true, each fold builds a separate atomic cache only for its selected validation sources. It stores exact model-sized RGB and composed-target patches at half-patch stride, full targets and optional join masks for stitched metrics, and per-patch adaptive Soft-clDice counts when enabled. It includes every grid position, including background. The cache is removed in fold cleanup; incomplete-fold resume removes stale data and rebuilds it. The direct validation path remains available for legacy configs. Test patch records and test evaluation are unchanged and do not use this cache.
+
+## Post-training TracIn patching
+
+Post-training TracIn uses a separate grid. It reads only `patching.patch_size` from the saved training config and starts patches at `0, P, 2P, ...` on each axis. It omits a residual strip smaller than `P`; a source no larger than `P` contributes one padded patch. Consequently, selected patches never overlap and the training overlap, stride, and randomization settings do not affect analysis. Candidates are classified from the effective multiclass target as background, inoculum-only, loci-only, or loci-and-inoculum and sampled without replacement using `tracin-config.yaml`. One seeded manifest is built over the union of train/validation sources in every saved fold and then filtered by fold. The optional analysis cache stores only those selected RGB and target patches as uint8 memmaps and validates reuse with a manifest fingerprint.
+
+## Dataset statistics patching
+
+`python -m src.analysis.dataset_statistics --config multiclass-config-segformer.yaml` reads original CSV train/validation/test membership and produces `whole_images.csv`, `all_patches.csv`, and `foreground_plus_background.csv` under `outputs/<project>/dataset_statistics/`. Each report includes per-image, split, and overall rows. See the [README](README.md#dataset-pixel-and-patch-statistics) for flags and column meanings.
+
+This analysis uses `patching.patch_size` with starts `0, P, 2P, ...` up to each source boundary. Partial right/bottom patches are retained at their real size, including images smaller than one patch. Pixels are never padded or duplicated, so whole-image and all-patch pixel totals agree exactly. Configured stride/overlap, random offsets, context scaling, and augmentation do not affect this grid.
+
+The filtered comparison always enables foreground filtering and background retention for all three splits. Effective foreground must be positive and meet `min_foreground_pixels`; nonempty patches below that threshold are discarded. The shared training sampler selects a per-source quota of strictly background-only patches using `percentage_of_background` of the background-only candidate count, ceiling rounding, minimum one when available, and an availability cap. Selection uses `train.seed`, the source filename, and epoch 1. A configured minimum of zero still requires positive foreground for foreground retention. This is a comparison scenario rather than the actual validation/test sampling policy.
+
+Raw pixel statistics retain original loci/inoculum overlap; effective pixel statistics and patch types apply optional training join merging and inoculum precedence. Patch percentages describe retained patch counts, while pixel percentages describe retained real pixels, so partial patches contribute fewer pixels but still count as one patch.
 
 ## Optional FIVES training patches
 
@@ -67,7 +84,7 @@ These records always use scale `1.0`; they do not use the fungal training grid, 
 
 ## Patching inspection
 
-`src.patching.explain` is a binary, target-specific diagnostic. With caching enabled it outlines static regions in gray and reports their count and size in addition to epoch-selected final crops. It reports active containment and background-only settings plus candidate, kept, total discarded, foreground-filtered, containment-filtered, normal, scaled-context, and background-only counts; scale statistics; and source/split resolution tables. Each source table includes a `background` column. The resolution-table bins span from the configured model patch size through the training `scaled_context.max_scale` source-crop size.
+`src.patching.explain` is a binary, target-specific diagnostic. With caching enabled it outlines static regions in gray and reports their count and size in addition to epoch-selected final crops. It reports active containment and background-only settings plus candidate, kept, total discarded, foreground-filtered, containment-filtered, normal, scaled-context, and background-only counts; scale statistics; and source/split resolution tables. It also reports total available and selected background-only patches and an available-to-selected count for every source, using the configured `percentage_of_background`. Each source table includes a `background` column. The resolution-table bins span from the configured model patch size through the training `scaled_context.max_scale` source-crop size. When `split.mode: csv` resolves successfully, the last stdout block compares train-only background selection at 5%, 10%, 15%, 20%, and 25%. These are hypothetical enabled-background quotas calculated independently per training source from the same epoch's candidate pool; validation and test candidates do not contribute.
 
 ```bash
 python -m src.patching.explain --config config.yaml --target loci --epoch 1
@@ -106,3 +123,17 @@ Update this document when any of these implementation details change:
 - the behavior or output of `src.patching.explain`.
 
 Changing only experiment parameter values in a YAML file does not require copying those values into this guide.
+
+## Leave-one-group-out patch ownership
+
+The dedicated fast/nested workflow uses the same `run_training_stage` patch and
+loader construction as ordinary training. Each outer held-out group is excluded
+before training cache construction. Inner validation caches include only that
+fold's validation sources. Fast and final-refit stages train on all development
+sources with no validation cache or validation patch pass. Their outer evaluation
+uses the ordinary fixed, overlapping inference grid. Patch geometry, foreground
+filtering, randomization, and optional FIVES patches retain their configured behavior.
+
+### Shared source decoding and inference resizing
+
+All training and validation caches, direct datasets, TracIn patches, and inference use `src/utils/io.py:load_rgb_image`. For `I;16` TIFF sources, the high byte supplies the 8-bit intensity replicated into RGB. Inference interpolates predicted probabilities back to `patching.patch_size` before removing padding and averaging overlaps, including when `data.image_size` differs from the patch footprint.

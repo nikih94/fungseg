@@ -253,7 +253,7 @@ class QualitativeEvaluationTests(unittest.TestCase):
 
     def test_kfold_detection_uses_saved_split_mode(self) -> None:
         self.assertTrue(_is_kfold_run({"split": {"mode": "kfold"}}))
-        self.assertFalse(_is_kfold_run({"split": {"mode": "train_val"}}))
+        self.assertFalse(_is_kfold_run({"split": {"mode": "csv"}}))
         self.assertFalse(_is_kfold_run({}))
 
 

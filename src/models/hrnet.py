@@ -14,6 +14,8 @@ from torch.nn import functional as F
 
 HRNETV2_W32_CHECKPOINT = "open-mmlab://msra/hrnetv2_w32"
 HRNETV2_W32_CHANNELS = (32, 64, 128, 256)
+HRNETV2_W40_CHECKPOINT = "open-mmlab://msra/hrnetv2_w40"
+HRNETV2_W40_CHANNELS = (40, 80, 160, 320)
 _MMSEG_RUNTIME_PREFIX = "_fungseg_mmseg_runtime"
 _MMSEG_LOAD_LOCK = threading.Lock()
 
@@ -55,7 +57,7 @@ def _load_mmseg_hrnet_classes() -> tuple[type[nn.Module], type[nn.Module]]:
             from mmseg.registry import MODELS  # noqa: F401
         except ImportError as error:
             raise ImportError(
-                "HRNetV2-W32 requires mmsegmentation, mmengine, and "
+                "HRNetV2 requires mmsegmentation, mmengine, and "
                 "mmcv-lite. Install the project requirements with "
                 "'pip install -r requirements.txt'."
             ) from error
@@ -150,7 +152,7 @@ def _load_mmseg_hrnet_classes() -> tuple[type[nn.Module], type[nn.Module]]:
         return hrnet_module.HRNet, fcn_module.FCNHead
 
 
-def _hrnetv2_w32_extra() -> dict[str, dict[str, Any]]:
+def _hrnetv2_extra(channels: tuple[int, ...]) -> dict[str, dict[str, Any]]:
     return {
         "stage1": {
             "num_modules": 1,
@@ -164,27 +166,30 @@ def _hrnetv2_w32_extra() -> dict[str, dict[str, Any]]:
             "num_branches": 2,
             "block": "BASIC",
             "num_blocks": (4, 4),
-            "num_channels": HRNETV2_W32_CHANNELS[:2],
+            "num_channels": channels[:2],
         },
         "stage3": {
             "num_modules": 4,
             "num_branches": 3,
             "block": "BASIC",
             "num_blocks": (4, 4, 4),
-            "num_channels": HRNETV2_W32_CHANNELS[:3],
+            "num_channels": channels[:3],
         },
         "stage4": {
             "num_modules": 3,
             "num_branches": 4,
             "block": "BASIC",
             "num_blocks": (4, 4, 4, 4),
-            "num_channels": HRNETV2_W32_CHANNELS,
+            "num_channels": channels,
         },
     }
 
 
 class MMSegHRNetV2W32(nn.Module):
     """MMSegmentation HRNetV2-W32 with its standard resize-concat FCN head."""
+
+    channels = HRNETV2_W32_CHANNELS
+    checkpoint = HRNETV2_W32_CHECKPOINT
 
     def __init__(
         self,
@@ -198,26 +203,26 @@ class MMSegHRNetV2W32(nn.Module):
 
         if encoder_weights not in {None, "imagenet"}:
             raise ValueError(
-                "HRNetV2-W32 encoder_weights must be 'imagenet' or null."
+                "HRNetV2 encoder_weights must be 'imagenet' or null."
             )
 
         norm_cfg = {"type": "SyncBN", "requires_grad": True}
         init_cfg = (
-            {"type": "Pretrained", "checkpoint": HRNETV2_W32_CHECKPOINT}
+            {"type": "Pretrained", "checkpoint": self.checkpoint}
             if encoder_weights == "imagenet"
             else None
         )
         self.encoder = HRNet(
-            extra=_hrnetv2_w32_extra(),
+            extra=_hrnetv2_extra(self.channels),
             in_channels=int(in_channels),
             norm_cfg=norm_cfg,
             norm_eval=False,
             init_cfg=init_cfg,
         )
         self.decoder = FCNHead(
-            in_channels=list(HRNETV2_W32_CHANNELS),
+            in_channels=list(self.channels),
             in_index=(0, 1, 2, 3),
-            channels=sum(HRNETV2_W32_CHANNELS),
+            channels=sum(self.channels),
             input_transform="resize_concat",
             kernel_size=1,
             num_convs=1,
@@ -235,6 +240,11 @@ class MMSegHRNetV2W32(nn.Module):
         self.encoder.init_weights()
         self.decoder.init_weights()
 
+    @property
+    def segmentation_head(self) -> nn.Module:
+        """Expose the classifier without registering a second checkpoint path."""
+        return self.decoder.conv_seg
+
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         input_size = inputs.shape[-2:]
         logits = self.decoder(self.encoder(inputs))
@@ -244,3 +254,24 @@ class MMSegHRNetV2W32(nn.Module):
             mode="bilinear",
             align_corners=False,
         )
+
+
+class MMSegHRNetV2W40(MMSegHRNetV2W32):
+    """HRNetV2-W40 with a 600-channel resize-concat FCN head."""
+
+    channels = HRNETV2_W40_CHANNELS
+    checkpoint = HRNETV2_W40_CHECKPOINT
+
+
+class MMSegHRNetV2W18(MMSegHRNetV2W32):
+    """HRNetV2-W18 using the same MMSeg backbone and ImageNet pipeline."""
+
+    channels = (18, 36, 72, 144)
+    checkpoint = "open-mmlab://msra/hrnetv2_w18"
+
+
+class MMSegHRNetV2W48(MMSegHRNetV2W32):
+    """HRNetV2-W48 using the same MMSeg backbone and ImageNet pipeline."""
+
+    channels = (48, 96, 192, 384)
+    checkpoint = "open-mmlab://msra/hrnetv2_w48"

@@ -37,7 +37,7 @@ def patching_config(
             },
             "background_only": {
                 "enabled": True,
-                "percentage_of_foreground": background_percentage,
+                "percentage_of_background": background_percentage,
             },
             "scaled_context": {"enabled": False},
         },
@@ -186,6 +186,28 @@ class StaticPatchCacheTests(unittest.TestCase):
             cache.cleanup()
             self.assertFalse((root / ".train_patch_cache").exists())
 
+    def test_background_percentage_rounding_and_zero_minimum(self) -> None:
+        for count, percentage, expected in ((4, 10, 1), (21, 10, 3), (4, 100, 4), (4, 0, 1)):
+            for minimum in (0, 1):
+                with self.subTest(count=count, percentage=percentage, minimum=minimum):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        root = Path(tmpdir)
+                        config = patching_config(filter_empty=True, background_percentage=percentage)
+                        config["min_foreground_pixels"] = minimum
+                        config["train"]["random_offset"]["enabled"] = False
+                        cache = build_binary_cache(
+                            root, np.zeros((4, 4 * count, 3), dtype=np.uint8),
+                            np.zeros((4, 4 * count), dtype=np.uint8), config,
+                            iterations=False,
+                        )
+                        records = build_epoch_training_crop_records(
+                            cache, ["image.png"], config, epoch=1, base_seed=4,
+                            fold_index=0, segmentation_mode="binary", merge_join_masks=False,
+                        )
+                        self.assertEqual(len(records), expected)
+                        self.assertTrue(all(record.is_background_only for record in records))
+                        cache.cleanup()
+
     def test_final_crop_controls_filter_and_background_quota(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -211,7 +233,7 @@ class StaticPatchCacheTests(unittest.TestCase):
                 sum(not item.is_background_only for item in records), 20
             )
             self.assertEqual(
-                sum(item.is_background_only for item in records), 2
+                sum(item.is_background_only for item in records), 1
             )
 
             cache.cleanup()
@@ -392,6 +414,139 @@ class StaticPatchCacheTests(unittest.TestCase):
                 validation_cache.full_join_mask("image.png"), join
             )
             validation_cache.cleanup()
+
+
+class FinalCropIterationRegressionTests(unittest.TestCase):
+    def test_crop_and_transformed_target_override_region_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = np.zeros((128, 128, 3), dtype=np.uint8)
+            mask = np.zeros((128, 128), dtype=np.uint8)
+            mask[32:96, :40] = 255
+            paths = [root / name for name in ("image.png", "mask.png")]
+            Image.fromarray(image).save(paths[0]); Image.fromarray(mask).save(paths[1])
+            original = OriginalImageRecord("image", paths[0], paths[1], 128, 128)
+            config = patching_config()
+            config.update(patch_size=64, overlap=32, stride=32)
+            config["train"]["random_offset"]["enabled"] = False
+            cache = build_static_patch_cache(
+                [original], root, config, segmentation_mode="binary",
+                merge_join_masks=False, compute_soft_cldice_iterations=True,
+                iteration_margin=0, iteration_round_up_to=1,
+            )
+            self.addCleanup(cache.cleanup)
+            records = build_epoch_training_crop_records(
+                cache, ["image"], config, epoch=1, base_seed=1, fold_index=0,
+                segmentation_mode="binary", merge_join_masks=False,
+            )
+            crop = next(r for r in records if r.x == 0 and r.y == 32)
+            self.assertEqual(cache.records[crop.cache_index].soft_cldice_iterations, 31)
+            self.assertEqual(crop.soft_cldice_iterations, 39)
+            dataset = CachedSegmentationPatchDataset([crop], cache, None, "binary", 127, False, None, None, 140)
+            self.assertEqual(dataset[0]["soft_cldice_iterations"], 39)
+            # A deterministic geometric transform widens the edge-touching slab.
+            def widen(*, image, mask):
+                mask = mask.copy(); mask[:, :50] = 1
+                return {"image": torch.from_numpy(image.copy()).permute(2, 0, 1).float(),
+                        "mask": torch.from_numpy(mask)}
+            dataset.transforms = widen
+            self.assertEqual(dataset[0]["soft_cldice_iterations"], 49)
+            dataset.source_soft_cldice_iterations = {"image": 7}
+            self.assertEqual(dataset[0]["soft_cldice_iterations"], 7)
+
+    def test_multiclass_validation_and_tracin_receive_same_count(self):
+        from src.analysis.tracin import (
+            build_patch_manifest, load_tracin_config, TracinPatchDataset, TracinAdaptiveLoss,
+        )
+        from src.utils.config import load_config
+        from src.engine.trainer import Trainer
+        from src.data.dataset import get_val_transforms
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loci = np.zeros((64, 64), dtype=np.uint8); loci[:, :40] = 255
+            paths = {}
+            for name, array in (("image", np.zeros((64, 64, 3), dtype=np.uint8)),
+                                ("loci", loci), ("inoculum", np.zeros_like(loci))):
+                paths[name] = root / (name + ".png"); Image.fromarray(array).save(paths[name])
+            original = OriginalImageRecord("image", paths["image"], paths["loci"], 64, 64,
+                                           {n: paths[n] for n in ("loci", "inoculum")})
+            geometry = {"patch_size": 64, "stride": 32, "mask_threshold": 127}
+            cache = build_static_validation_patch_cache(
+                [original], root, geometry, segmentation_mode="multiclass",
+                merge_join_masks=False, compute_soft_cldice_iterations=True,
+                iteration_margin=10, iteration_round_up_to=10,
+            )
+            self.addCleanup(cache.cleanup)
+            self.assertEqual(cache.records[0].soft_cldice_iterations, 50)
+            class RecordingLoss(torch.nn.Module):
+                def forward(self, logits, targets, soft_cldice_iterations=None):
+                    self.counts = soft_cldice_iterations.cpu().tolist()
+                    return logits.sum() * 0
+            trainer = Trainer.__new__(Trainer)
+            trainer.model = torch.nn.Conv2d(3, 3, 1)
+            trainer.loss_fn = RecordingLoss()
+            trainer.device = torch.device("cpu")
+            trainer.data_config = geometry
+            trainer.val_original_records = [original]
+            trainer.validation_patch_cache = cache
+            trainer.segmentation_mode = "multiclass"
+            trainer.class_names = {"loci": 1, "inoculum": 2}
+            trainer.use_amp = trainer.use_tqdm = False
+            trainer.composite_metrics = {}
+            trainer._full_image_target_skeleton_cache = {}
+            trainer.soft_cldice_foreground_only = False
+            for size, expected in ((None, 50), (128, 90)):
+                trainer.val_patch_transforms = get_val_transforms(size)
+                trainer._evaluate_full_images(epoch=1, epochs=1)
+                self.assertEqual(trainer.loss_fn.counts, [expected])
+            trainer.soft_cldice_iterations = {"image": 7}
+            trainer._evaluate_full_images(epoch=1, epochs=1)
+            self.assertEqual(trainer.loss_fn.counts, [7])
+            training = load_config("multiclass-config-segformer.yaml")
+            training["patching"]["patch_size"] = 64
+            # Exercise the shared training stage (ordinary and leave-one-out),
+            # including batch collation and loss keyword propagation.
+            from src.train import run_training_stage
+            from src.data.folds import SplitDefinition
+            from src.losses.factory import build_loss
+            import logging
+            training["patching"].update(overlap=32, stride=32, filter_empty_patches=False)
+            training["data"].update(num_workers=0, batch_size=1)
+            training["train"].update(epochs=1, mixed_precision=False, use_tqdm=False)
+            training["scheduler"] = {"name": "none"}
+            training["early_stopping"]["enabled"] = False
+            training_cache = build_static_patch_cache(
+                [original], root / "training", training["patching"],
+                segmentation_mode="multiclass", merge_join_masks=False,
+                compute_soft_cldice_iterations=True, iteration_margin=10,
+                iteration_round_up_to=10,
+            )
+            self.addCleanup(training_cache.cleanup)
+            class TinyModel(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.encoder = torch.nn.Conv2d(3, 4, 1)
+                    self.head = torch.nn.Conv2d(4, 3, 1)
+                def forward(self, inputs):
+                    return self.head(self.encoder(inputs))
+            objective = build_loss(training["loss"])
+            with patch("src.train.build_model", return_value=TinyModel()), \
+                 patch("src.train.build_loss", return_value=objective), \
+                 patch("src.train.get_train_transforms", return_value=get_val_transforms()), \
+                 patch.object(objective, "forward_with_components", wraps=objective.forward_with_components) as observed:
+                run_training_stage(
+                    training, [original], SplitDefinition(["image"], [], []),
+                    root / "training", torch.device("cpu"), logging.getLogger("ast02"),
+                    static_cache=training_cache, refit=True,
+                )
+            self.assertEqual(observed.call_args.kwargs["soft_cldice_iterations"].tolist(), [50])
+            analysis = load_tracin_config("tracin-config.yaml")
+            patches, _ = build_patch_manifest([original], training, analysis)
+            self.assertEqual(patches[0].soft_cldice_iterations, 50)
+            _, encoded = TracinPatchDataset(patches, training)[0]
+            loss = RecordingLoss()
+            TracinAdaptiveLoss(loss)(torch.zeros(1, 3, 64, 64), encoded[None])
+            self.assertEqual(loss.counts, [50])
 
 
 if __name__ == "__main__":
