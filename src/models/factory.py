@@ -219,6 +219,8 @@ def build_model(config: dict[str, Any]):
             in_channels=int(config.get("in_channels", 3)),
             num_classes=int(config.get("num_classes", 3)),
             encoder_weights=config.get("encoder_weights", "imagenet"),
+            decoder_type=config.get("decoder_type", "fcn"),
+            ocr=config.get("ocr"),
         )
 
     if model_name == "deeplabv3_resnet50":

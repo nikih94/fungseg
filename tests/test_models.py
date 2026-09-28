@@ -25,6 +25,90 @@ from src.utils.config import config_for_persistence, load_config
 
 
 class ModelFactoryTests(unittest.TestCase):
+    def test_hrnet_ocr_forward_backward_optimizer_and_persistence(self) -> None:
+        config = load_config("multiclassHRNetOCR.yaml")
+        config["model"]["encoder_weights"] = None
+        config["model"]["ocr"].update(
+            channels=32, ocr_channels=16, coarse_channels=24, dropout=0.1,
+        )
+        persisted = config_for_persistence(config)
+        self.assertEqual(persisted["model"]["ocr"], config["model"]["ocr"])
+        self.assertNotIn("decoder_channels", persisted["model"])
+        model = build_model(persisted["model"]).train()
+        self.assertEqual(type(model.decoder).__name__, "OCRHead")
+        self.assertEqual(type(model.coarse_head).__name__, "FCNHead")
+        self.assertEqual(model.encoder.extra["stage4"]["num_channels"], (40, 80, 160, 320))
+        self.assertIs(model.segmentation_head, model.decoder.conv_seg)
+        inputs = torch.randn(2, 3, 64, 64)
+        targets = torch.randint(0, 3, (2, 64, 64))
+        logits = model(inputs)
+        self.assertEqual(tuple(logits.shape), (2, 3, 64, 64))
+        # Use the real experiment objective with a short skeletonization loop.
+        loss_config = dict(config["loss"], iterations=2)
+        loss = build_loss(loss_config)(logits, targets)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        for parameter in (
+            model.encoder.conv1.weight,
+            model.coarse_head.conv_seg.weight,
+            model.decoder.conv_seg.weight,
+            model.decoder.object_context_block.key_project[0].conv.weight,
+        ):
+            self.assertIsNotNone(parameter.grad)
+            self.assertTrue(torch.isfinite(parameter.grad).all())
+            self.assertGreater(parameter.grad.abs().sum().item(), 0)
+        optimizer = build_optimizer(model, config["optimizer"])
+        groups = {group["group_name"]: {id(p) for p in group["params"]}
+                  for group in optimizer.param_groups}
+        self.assertTrue({id(p) for p in model.coarse_head.parameters()} <= groups["decoder"])
+        self.assertTrue({id(p) for p in model.decoder.parameters()} <= groups["decoder"])
+        self.assertFalse(groups["encoder"] & groups["decoder"])
+        self.assertEqual(groups["encoder"] | groups["decoder"], {id(p) for p in model.parameters()})
+        model.eval()
+        with torch.no_grad():
+            reference = model(inputs[:1, :, :61, :59])
+            self.assertEqual(tuple(reference.shape), (1, 3, 61, 59))
+            restored = build_model(persisted["model"]).eval()
+            restored.load_state_dict(model.state_dict(), strict=True)
+            torch.testing.assert_close(restored(inputs[:1, :, :61, :59]), reference)
+
+    def test_hrnet_ocr_default_config_and_pretrained_backbone(self) -> None:
+        from src.models.hrnet import _load_mmseg_hrnet_classes
+
+        config = config_for_persistence(load_config("multiclassHRNetOCR.yaml"))
+        backbone, _ = _load_mmseg_hrnet_classes()
+        with patch.object(backbone, "init_weights"):
+            model = build_model(config["model"]).eval()
+        self.assertEqual(model.encoder.init_cfg["checkpoint"], HRNETV2_W40_CHECKPOINT)
+        self.assertEqual(model.coarse_head.channels, 600)
+        self.assertEqual(model.decoder.channels, 512)
+        self.assertEqual(model.decoder.ocr_channels, 256)
+        with torch.no_grad():
+            logits = model(torch.randn(1, 3, 64, 64))
+        self.assertEqual(tuple(logits.shape), (1, 3, 64, 64))
+        self.assertTrue(torch.isfinite(logits).all())
+
+    def test_hrnet_ocr_binary_output(self) -> None:
+        model = build_model({
+            "name": "hrnetv2_w18", "encoder_weights": None,
+            "decoder_type": "ocr", "num_classes": 1,
+            "ocr": {"channels": 16, "ocr_channels": 8, "align_corners": True},
+        }).eval()
+        with torch.no_grad():
+            logits = model(torch.randn(1, 3, 64, 64))
+        self.assertEqual(tuple(logits.shape), (1, 1, 64, 64))
+        self.assertTrue(torch.isfinite(logits).all())
+
+    def test_hrnet_ocr_invalid_settings(self) -> None:
+        for options in ({"channels": 0}, {"ocr_channels": 1.5},
+                        {"coarse_channels": True}, {"dropout": float("nan")},
+                        {"dropout": 1.0}, {"align_corners": "false"}, {"scale": 2}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                build_model({"name": "hrnetv2_w40", "encoder_weights": None,
+                             "decoder_type": "ocr", "ocr": options})
+        with self.assertRaisesRegex(ValueError, "decoder_type"):
+            build_model({"name": "hrnetv2_w40", "decoder_type": "unknown"})
+
     def test_xl_model_factories_and_persisted_configs(self) -> None:
         cases = (
             ("HRNet", "hrnetv2_w40", "hrnetv2_w40"),

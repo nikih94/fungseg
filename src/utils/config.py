@@ -162,6 +162,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "num_classes": 1,
         "encoder_name": "resnet18",
         "encoder_weights": "imagenet",
+        "decoder_type": "fcn",
+        "ocr": {
+            "channels": 512,
+            "ocr_channels": 256,
+            "dropout": 0.0,
+            "align_corners": False,
+        },
         "decoder_normalization": "instancenorm",
         "decoder_channels": [512, 256, 128, 64, 32],
         "decoder_attention_type": None,
@@ -929,7 +936,8 @@ def config_for_persistence(
         "refine_half_channels",
         "refine_full_channels",
     }
-    known_model_keys = unet_keys | segformer_keys | refinement_keys
+    hrnet_keys = {"decoder_type", "ocr"}
+    known_model_keys = unet_keys | segformer_keys | refinement_keys | hrnet_keys
     if model_name.startswith("unetplusplus"):
         _retain_known_relevant_keys(model, known_model_keys, unet_keys)
     elif model_name in {"segformer", "segformer_mit_b3", "segformer_mit_b4", "segformer_mit_b5"}:
@@ -947,7 +955,8 @@ def config_for_persistence(
     elif model_name in {"deeplabv3plus_resnet18", "deeplabv3plus_resnet34", "deeplabv3plus_resnet50", "deeplabv3plus_resnet101"}:
         _retain_known_relevant_keys(model, known_model_keys, set())
     elif model_name in {"hrnetv2_w18", "hrnetv2_w32", "hrnetv2_w40", "hrnetv2_w48"}:
-        _retain_known_relevant_keys(model, known_model_keys, set())
+        retained = hrnet_keys if model.get("decoder_type", "fcn") == "ocr" else set()
+        _retain_known_relevant_keys(model, known_model_keys, retained)
     elif model_name in {"deeplabv3_resnet50", "fcn_resnet50"}:
         _retain_known_relevant_keys(model, known_model_keys | {"in_channels"}, set())
 

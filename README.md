@@ -11,7 +11,7 @@ pip install -r requirements.txt
 python -m src.train --config multiclass-config-segformer.yaml
 ```
 
-HRNet support uses MMSegmentation 1.2.2 with `mmcv-lite`. The adapter selectively loads the upstream HRNet and FCNHead modules because MMSegmentation's eager all-model import otherwise requests compiled `mmcv.ops` extensions used only by unrelated architectures. No compiled MMCV installation is required for this plain HRNet path.
+HRNet support uses MMSegmentation 1.2.2 with `mmcv-lite`. The adapter selectively loads the upstream HRNet, FCNHead, and OCRHead modules because MMSegmentation's eager all-model import otherwise requests compiled `mmcv.ops` extensions used only by unrelated architectures. No compiled MMCV installation is required for these HRNet paths.
 
 The checked-in root training configurations are independent multiclass experiments:
 
@@ -19,6 +19,7 @@ The checked-in root training configurations are independent multiclass experimen
 - `multiclass-config-HRNet.yaml`: multiclass segmentation with an ImageNet-pretrained HRNetV2-W32 backbone and plain FCN segmentation head.
 - `multiclass-config-deeplabV3+.yaml`: multiclass segmentation with DeepLabV3+/ResNet50 and ImageNet encoder weights.
 - `multiclass-config-segformer.yaml`: multiclass segmentation with a SegFormer MiT-B3 model and optional full-resolution refinement support.
+- `multiclassHRNetOCR.yaml`: HRNetV2-W40 with an OCR head; initialized from the SegFormer experiment with only its model section changed.
 
 The active multiclass SegFormer workflow has an [audit report](bug_reportv2.md) covering training, evaluation, and the root model variants.
 The [expanded Astra audit](bug_reportv2astra.md) also covers leave-one-out and TracIn analysis, with confirmed reproductions and baseline test limitations.
@@ -610,11 +611,22 @@ The model factory currently supports:
 
 - `unetplusplus`, `unetplusplus_resnet18`, `unetplusplus_resnet34`, `unetplusplus_resnet50`, and `unetplusplus_resnet101`;
 - `segformer`, `segformer_mit_b3`, `segformer_mit_b4`, and `segformer_mit_b5`;
-- `hrnetv2_w18`, `hrnetv2_w32`, `hrnetv2_w40`, and `hrnetv2_w48` using MMSegmentation HRNetV2 with a plain resize-concat FCN head;
+- `hrnetv2_w18`, `hrnetv2_w32`, `hrnetv2_w40`, and `hrnetv2_w48` using MMSegmentation HRNetV2 with a plain FCN head or cascaded OCR head;
 - `deeplabv3plus_resnet18`, `deeplabv3plus_resnet34`, `deeplabv3plus_resnet50`, and `deeplabv3plus_resnet101` using SMP DeepLabV3+; and
 - `deeplabv3_resnet50` and `fcn_resnet50` torchvision baselines.
 
 U-Net++ decoder normalization accepts `batchnorm`, `instancenorm`, `layernorm`, or `identity`; attention can be enabled with `decoder_attention_type: scse`. HRNet uses the standard MMSeg SyncBN layers, while the SegFormer, SMP DeepLabV3+, and torchvision models use their own architecture-specific normalization.
+
+Run the HRNet OCR experiment with:
+
+```bash
+venv/bin/python -m src.train --config multiclassHRNetOCR.yaml
+```
+
+HRNet variants accept `model.decoder_type: fcn` (default) or `ocr`. The OCR path reuses MMSegmentation's [FCNHead](https://github.com/open-mmlab/mmsegmentation/blob/main/mmseg/models/decode_heads/fcn_head.py) for coarse predictions and [OCRHead](https://github.com/open-mmlab/mmsegmentation/blob/main/mmseg/models/decode_heads/ocr_head.py) for object-context refinement. Both consume all four HRNet branches. `model.ocr` exposes `coarse_channels` (defaults to the sum of backbone branch widths), `channels` (OCR feature width), `ocr_channels` (attention width), `dropout` (classifier probability in `[0, 1)`), and `align_corners` (bilinear resizing in the heads and final output). Widths must be positive integers. `encoder_weights: imagenet` initializes the backbone; `null` trains it from scratch. The coarse and OCR heads start from random weights and both use the decoder optimizer group. OCR attention scale stays at 1.
+
+The configured project loss supervises the final full-resolution OCR logits. Gradients propagate through the coarse predictions into the FCN head; no separate coarse auxiliary loss is added. This preserves the SegFormer experiment's objective and differs from MMSegmentation's standard OCRNet training recipe, which also supervises its coarse predictions. The adapter returns the same raw tensor interface in training and inference, including binary one-logit models. Checkpoints retain all head weights, and TracIn's `head` selection resolves to the final OCR classifier. The new YAML is an independent experiment after creation; its other sections initially match `multiclass-config-segformer.yaml` exactly.
+
 
 `experiments/model_comparison_XL/` compares U-Net++/ResNet101, DeepLabV3+/ResNet101, SegFormer MiT-B3 (without refinement), and HRNetV2-W40/FCN, all with ImageNet encoder weights. Run `venv/bin/python -m src.run_experiments model_comparison_XL --validate-only` to check the dataset/configs, then omit `--validate-only` to train. HRNet W40 uses branches `(40, 80, 160, 320)` and the OpenMMLab W40 checkpoint; W32 configs and checkpoint shapes remain supported. See [experiment notes](experiments/README.md) for GPU smoke-test measurements.
 

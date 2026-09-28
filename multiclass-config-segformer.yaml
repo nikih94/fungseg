@@ -25,13 +25,11 @@ join_masks:
 
 data:
   image_extensions: [".png", ".jpg", ".jpeg", ".tif", ".tiff"]
-  use_fives: false
   num_workers: 16
   persistent_workers: false
   prefetch_factor:  4
   pin_memory: true
   batch_size:  4
-  image_size: null
   train_patch_cache:
     enabled: true
 
@@ -61,14 +59,8 @@ patching:
         enabled: true
         threshold: 0.8
         preserve_normal_patches: true
-  validation:
-    random_offset:
-      enabled: false
-    scaled_context:
-      enabled: false
 
 validation:
-  start_epoch: 1
   full_image:
     enabled: true
     patch_cache:
@@ -76,9 +68,6 @@ validation:
     batch_size: 8
     interval_epochs: 1
     selection: all
-    max_images: null
-    loss:
-      patch_selection: non_overlapping
     composite_metrics:
       balanced:
         weights:
@@ -139,59 +128,32 @@ model:
   encoder_depth: 5
   decoder_segmentation_channels: 256
   upsampling: 4
-  refinement:
-    enabled: false
-    shallow_channels: [16, 32]
-    refine_half_channels: [128, 64]
-    refine_full_channels: [32, 32]
 
 loss:
+  iterations: 140
   name: multiclass_adaptive_patch_ce_dice_loci_cldice
   weighting: adaptive #fixed # adaptive # adaptive or fixed; both weight tables remain available
-  focal_gamma: 2.0
-  focal_alpha: null # Optional [background, loci, inoculum] class weights.
-  tversky_alpha: 0.3 # False-positive penalty for loci.
-  tversky_beta: 0.7 # False-negative penalty for loci.
-  tversky_smooth: 1.0e-6 # Additive numerator/denominator smoothing.
-  tversky_eps: 1.0e-7 # Denominator floor; distinct from smoothing.
-  fixed_weights:
-    cross_entropy: 0.0
-    focal: 0.25
-    dice_loci: 0.25
-    tversky_loci: 0.0 # Optional in fixed mode; still restricted to loci-bearing patches.
-    dice_inoculum: 0.25
-    loci_cldice: 0.25
   patch_type_weights:
     background_only:
       cross_entropy: 1.0
-      focal: 0.0
       dice_loci: 0.0
-      tversky_loci: 0.0
       dice_inoculum: 0.0
       loci_cldice: 0.0
     inoculum_only:
       cross_entropy: 0.5
-      focal: 0.0
       dice_loci: 0.0
-      tversky_loci: 0.0
       dice_inoculum: 0.5
       loci_cldice: 0.0
     loci_only:
       cross_entropy: 0.3333333333333333
-      focal: 0.0
       dice_loci: 0.3333333333333333
-      tversky_loci: 0.0 # Additional literal weight; other components stay unchanged.
       dice_inoculum: 0.0
       loci_cldice: 0.3333333333333333
     loci_and_inoculum:
       cross_entropy: 0.25
-      focal: 0.0
       dice_loci: 0.25
-      tversky_loci: 0.0
       dice_inoculum: 0.25
       loci_cldice: 0.25
-  iterations: 140
-  iterations_csv: null
   static_patch_iterations:
     enabled: true
     margin_iterations: 10
@@ -228,11 +190,10 @@ early_stopping:
   start_epoch: 8
 
 checkpointing:
-  primary: balanced
-  save_last: false
   interval:
     enabled: false
-    interval_epochs: 10
+  primary: balanced
+  save_last: false
   explicit_epochs:
     enabled: false
     epochs: [1, 2, 3, 5, 8, 12, 17, 25, 32, 40]
@@ -267,15 +228,6 @@ inference:
 
 test_evaluation:
   enabled: true
-  include_last_checkpoint: false
-  threshold_sweep: false
 
 qualitative_evaluation:
   enabled: false
-  data_root: null
-  split: test
-  crop_patch_grid: [3, 3]
-  min_foreground_ratio: 0.005
-  max_foreground_ratio: 0.15
-  selection_seed: 42
-  max_checkpoints: null

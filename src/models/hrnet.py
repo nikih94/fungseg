@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import sys
 import threading
 import types
@@ -39,17 +40,18 @@ def _load_module(name: str, path: Path) -> types.ModuleType:
 
 
 def _load_mmseg_hrnet_classes() -> tuple[type[nn.Module], type[nn.Module]]:
-    """Load only MMSeg modules needed by plain HRNet, avoiding optional ops.
+    """Load only MMSeg modules needed by HRNet FCN/OCR, avoiding optional ops.
 
     MMSegmentation 1.2 eagerly imports every model when ``mmseg.models`` is
     imported. Some unrelated models import compiled ``mmcv.ops`` extensions.
-    The plain HRNet/FCN path needs only mmcv-lite's Python CNN builders, so the
+    The HRNet FCN/OCR paths need only mmcv-lite's Python CNN builders, so the
     upstream source modules are loaded under a private package namespace.
     """
     hrnet_name = f"{_MMSEG_RUNTIME_PREFIX}.models.backbones.hrnet"
     fcn_name = f"{_MMSEG_RUNTIME_PREFIX}.models.decode_heads.fcn_head"
+    ocr_name = f"{_MMSEG_RUNTIME_PREFIX}.models.decode_heads.ocr_head"
     with _MMSEG_LOAD_LOCK:
-        if hrnet_name in sys.modules and fcn_name in sys.modules:
+        if all(name in sys.modules for name in (hrnet_name, fcn_name, ocr_name)):
             return sys.modules[hrnet_name].HRNet, sys.modules[fcn_name].FCNHead
 
         try:
@@ -66,11 +68,14 @@ def _load_mmseg_hrnet_classes() -> tuple[type[nn.Module], type[nn.Module]]:
         required = (
             models_path / "backbones/hrnet.py",
             models_path / "decode_heads/fcn_head.py",
+            models_path / "decode_heads/ocr_head.py",
+            models_path / "decode_heads/cascade_decode_head.py",
+            models_path / "utils/self_attention_block.py",
         )
         if not all(path.is_file() for path in required):
             raise ImportError(
                 "The installed MMSegmentation package does not contain the "
-                "expected HRNet and FCNHead modules."
+                "expected HRNet, FCNHead, and OCRHead modules."
             )
 
         prefix = _MMSEG_RUNTIME_PREFIX
@@ -88,6 +93,11 @@ def _load_mmseg_hrnet_classes() -> tuple[type[nn.Module], type[nn.Module]]:
         utils_package.resize = wrappers.resize
         utils_package.Upsample = wrappers.Upsample
         utils_package.ResLayer = res_layer.ResLayer
+        attention = _load_module(
+            f"{prefix}.models.utils.self_attention_block",
+            models_path / "utils/self_attention_block.py",
+        )
+        utils_package.SelfAttentionBlock = attention.SelfAttentionBlock
 
         _load_module(
             f"{prefix}.models.backbones.resnet", models_path / "backbones/resnet.py"
@@ -142,6 +152,14 @@ def _load_mmseg_hrnet_classes() -> tuple[type[nn.Module], type[nn.Module]]:
                 models_path / "decode_heads/decode_head.py",
             )
             fcn_module = _load_module(fcn_name, models_path / "decode_heads/fcn_head.py")
+            _load_module(
+                f"{prefix}.models.decode_heads.cascade_decode_head",
+                models_path / "decode_heads/cascade_decode_head.py",
+            )
+            _load_module(
+                ocr_name,
+                models_path / "decode_heads/ocr_head.py",
+            )
         finally:
             for name, previous in previous_modules.items():
                 if previous is missing:
@@ -186,7 +204,7 @@ def _hrnetv2_extra(channels: tuple[int, ...]) -> dict[str, dict[str, Any]]:
 
 
 class MMSegHRNetV2W32(nn.Module):
-    """MMSegmentation HRNetV2-W32 with its standard resize-concat FCN head."""
+    """MMSegmentation HRNetV2-W32 with a resize-concat FCN or cascaded OCR head."""
 
     channels = HRNETV2_W32_CHANNELS
     checkpoint = HRNETV2_W32_CHECKPOINT
@@ -197,8 +215,32 @@ class MMSegHRNetV2W32(nn.Module):
         in_channels: int = 3,
         num_classes: int = 3,
         encoder_weights: str | None = "imagenet",
+        decoder_type: str = "fcn",
+        ocr: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
+        if decoder_type not in {"fcn", "ocr"}:
+            raise ValueError("HRNet decoder_type must be 'fcn' or 'ocr'.")
+        self.decoder_type = decoder_type
+        if ocr is not None and not isinstance(ocr, dict):
+            raise ValueError("model.ocr must be a mapping.")
+        options = dict(ocr or {})
+        allowed = {"channels", "ocr_channels", "coarse_channels", "dropout", "align_corners"}
+        if decoder_type == "ocr":
+            if options.keys() - allowed:
+                raise ValueError(f"Unknown HRNet OCR options: {sorted(options.keys() - allowed)}")
+            for key, default in (("channels", 512), ("ocr_channels", 256),
+                                 ("coarse_channels", sum(self.channels))):
+                value = options.setdefault(key, default)
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"model.ocr.{key} must be a positive integer.")
+            dropout = options.setdefault("dropout", 0.0)
+            if (isinstance(dropout, bool) or not isinstance(dropout, (int, float))
+                    or not math.isfinite(dropout) or not 0 <= dropout < 1):
+                raise ValueError("model.ocr.dropout must be finite and in [0, 1).")
+            if type(options.setdefault("align_corners", False)) is not bool:
+                raise ValueError("model.ocr.align_corners must be a boolean.")
+        self.align_corners = options.get("align_corners", False) if decoder_type == "ocr" else False
         HRNet, FCNHead = _load_mmseg_hrnet_classes()
 
         if encoder_weights not in {None, "imagenet"}:
@@ -222,7 +264,7 @@ class MMSegHRNetV2W32(nn.Module):
         self.decoder = FCNHead(
             in_channels=list(self.channels),
             in_index=(0, 1, 2, 3),
-            channels=sum(self.channels),
+            channels=options["coarse_channels"] if decoder_type == "ocr" else sum(self.channels),
             input_transform="resize_concat",
             kernel_size=1,
             num_convs=1,
@@ -230,13 +272,29 @@ class MMSegHRNetV2W32(nn.Module):
             dropout_ratio=-1,
             num_classes=int(num_classes),
             norm_cfg=norm_cfg,
-            align_corners=False,
+            align_corners=self.align_corners,
             loss_decode={
                 "type": "CrossEntropyLoss",
                 "use_sigmoid": False,
                 "loss_weight": 1.0,
             },
         )
+        if decoder_type == "ocr":
+            self.coarse_head = self.decoder
+            OCRHead = sys.modules[f"{_MMSEG_RUNTIME_PREFIX}.models.decode_heads.ocr_head"].OCRHead
+            self.decoder = OCRHead(
+                in_channels=list(self.channels),
+                in_index=(0, 1, 2, 3),
+                input_transform="resize_concat",
+                channels=options["channels"],
+                ocr_channels=options["ocr_channels"],
+                dropout_ratio=options["dropout"],
+                num_classes=int(num_classes),
+                norm_cfg=norm_cfg,
+                align_corners=self.align_corners,
+                scale=1,
+            )
+            self.coarse_head.init_weights()
         self.encoder.init_weights()
         self.decoder.init_weights()
 
@@ -247,17 +305,23 @@ class MMSegHRNetV2W32(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         input_size = inputs.shape[-2:]
-        logits = self.decoder(self.encoder(inputs))
+        features = self.encoder(inputs)
+        if self.decoder_type == "ocr":
+            # Keep the coarse prediction attached: the configured final-output
+            # loss trains both upstream MMSeg heads through the OCR gather step.
+            logits = self.decoder(features, self.coarse_head(features))
+        else:
+            logits = self.decoder(features)
         return F.interpolate(
             logits,
             size=input_size,
             mode="bilinear",
-            align_corners=False,
+            align_corners=self.align_corners,
         )
 
 
 class MMSegHRNetV2W40(MMSegHRNetV2W32):
-    """HRNetV2-W40 with a 600-channel resize-concat FCN head."""
+    """HRNetV2-W40 with configurable FCN/OCR decoding."""
 
     channels = HRNETV2_W40_CHANNELS
     checkpoint = HRNETV2_W40_CHECKPOINT

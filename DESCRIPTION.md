@@ -4,6 +4,8 @@ This repository contains a config-driven PyTorch segmentation pipeline. The main
 
 ## Repository map
 
+- `multiclassHRNetOCR.yaml`: HRNetV2-W40/OCR experiment initialized from the SegFormer YAML with only the model section replaced.
+
 - `multiclass-config.yaml`: loci/inoculum multiclass U-Net++/ResNet50 experiment.
 - `multiclass-config-HRNet.yaml`: matching loci/inoculum multiclass HRNetV2-W32/FCN experiment with ImageNet backbone weights.
 - `multiclass-config-deeplabV3+.yaml`: matching loci/inoculum multiclass DeepLabV3+/ResNet50 experiment with ImageNet encoder weights.
@@ -80,8 +82,8 @@ Dataset statistics uses its own partial-edge, non-overlapping analysis grid and 
 
 ### `src/models/`
 
-- `factory.py`: builds MMSeg HRNetV2-W18/W32/W40/W48/FCN, SMP U-Net++ and DeepLabV3+ (ResNet18/34/50/101), SMP SegFormer (including MiT-B4) with an optional refinement subsection for supported refinement encoders, the legacy MiT-B1/B2 refinement variants, or torchvision FCN/DeepLabV3 models from config.
-- `hrnet.py`: selectively loads the upstream MMSeg HRNetV2 backbone and standard resize-concat FCN head with `mmcv-lite`, avoiding compiled operators used only by unrelated MMSeg models, and adapts them to fungseg's raw full-resolution-logit interface. W18, W32, W40 and W48 select matching branch widths and ImageNet checkpoints.
+- `factory.py`: builds MMSeg HRNetV2-W18/W32/W40/W48 with FCN or OCR heads, SMP U-Net++ and DeepLabV3+ (ResNet18/34/50/101), SMP SegFormer (including MiT-B4) with an optional refinement subsection for supported refinement encoders, the legacy MiT-B1/B2 refinement variants, or torchvision FCN/DeepLabV3 models from config.
+- `hrnet.py`: selectively loads the upstream MMSeg HRNetV2 backbone and standard resize-concat FCN and cascaded OCR heads with `mmcv-lite`, avoiding compiled operators used only by unrelated MMSeg models, and adapts them to fungseg's raw full-resolution-logit interface. W18, W32, W40 and W48 select matching branch widths and ImageNet checkpoints.
 - `segformer_refinement.py`: combines a standard MiT-B1, MiT-B2, or MiT-B3 encoder and quarter-resolution SegFormer decoder with shallow half/full-resolution features and convolutional fusion blocks.
 - `wrappers.py`: normalizes SMP and torchvision outputs through `extract_logits()`.
 - `norms.py`: channel-wise 2D LayerNorm used for U-Net++ decoder normalization.
@@ -144,6 +146,9 @@ Multiclass discovery makes only complete, dimension-matched image/loci-mask/inoc
 The U-Net++, HRNetV2-W32, DeepLabV3+, and SegFormer multiclass YAML files, including `multiclass-config-segformer.yaml`, the MiT-B1/B2 refinement experiments and the obsolete MiT-B3 geometry-loss compatibility experiment, are independent experiments using the same architecture-neutral dataset, trainer, test-evaluation, inference, and qualitative-evaluation paths. The refinement architecture keeps SegFormer context fusion at quarter resolution, then combines it with a shallow input branch at half and full resolution before classification. Its tunable patching, channel widths, augmentation, loss, optimization, scheduling, and training values come from the selected YAML.
 
 The HRNetV2-W32 experiment uses MMSegmentation's standard W32 branches, resizes all four outputs to the highest-resolution branch, concatenates 480 channels, applies a 1×1 FCN feature convolution with SyncBN and ReLU, and then applies the final 1×1 three-class classifier. It has no auxiliary or context head, and the adapter bilinearly upsamples raw logits to the input patch size with `align_corners=False`.
+
+`model.decoder_type: ocr` keeps the selected HRNet encoder and uses upstream MMSeg `FCNHead` coarse predictions as the input to upstream `OCRHead` spatial gathering and object attention. The selective module loader additionally loads MMSeg's cascade base and shared attention block, without compiled MMCV operators. `model.ocr` controls coarse/feature/attention widths, classifier dropout, and resize alignment; attention scale is fixed at 1. The W40 experiment uses its matching ImageNet checkpoint. Both heads belong to the decoder optimizer group; `segmentation_head` exposes the final OCR classifier for TracIn. Only final logits enter the existing configured loss; the coarse head receives gradients through OCR, with no additional auxiliary objective. Inference returns full-resolution raw logits, and persistence retains the OCR settings and both heads' parameters. Existing FCN state-dict names remain compatible.
+
 
 The `experiments/model_comparison_XL/` group selects ResNet101 for U-Net++ and DeepLabV3+, MiT-B3 for plain SegFormer, and HRNetV2-W40. W40 keeps the same stage depths as W32 with branch widths `(40, 80, 160, 320)` and a 600-channel FCN feature convolution. The W32 class and state-dict layout remain compatible. Named model variants are recognized by config persistence, so saved runs retain their relevant decoder settings.
 

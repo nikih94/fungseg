@@ -30,6 +30,7 @@ When documentation and implementation disagree, inspect the code, active YAML co
 ├── multiclass-config.yaml            # multiclass U-Net++/ResNet50 experiment
 ├── multiclass-config-HRNet.yaml      # matching multiclass HRNetV2-W32 experiment
 ├── multiclass-config-deeplabV3+.yaml # matching multiclass DeepLabV3+/ResNet50 experiment
+├── multiclassHRNetOCR.yaml          # HRNetV2-W40/OCR variant of the SegFormer experiment
 ├── multiclass-config-segformer.yaml  # matching multiclass SegFormer MiT-B3 experiment
 ├── requirements.txt                  # runtime dependencies
 ├── experiments/                      # grouped training YAMLs and usage README
@@ -59,7 +60,7 @@ When documentation and implementation disagree, inspect the code, active YAML co
 │   ├── data/patch_cache.py           # Run-level training and fold-local validation caches
 │   ├── utils/run_resume.py           # Atomic fold-resume state and cleanup helpers
 │   ├── inference/                    # inference, recursive prediction, and evaluation workflows
-│   ├── models/hrnet.py               # MMSeg HRNetV2-W18/W32/W40/W48 plus plain FCN-head adapter
+│   ├── models/hrnet.py               # MMSeg HRNetV2-W18/W32/W40/W48 plus FCN/OCR-head adapters
 │   ├── models/segformer_refinement.py # MiT-B1/B2/B3 full-resolution refinement model
 │   └── ...                           # data, engine, models, patching, metrics, and utilities
 ├── tests/                            # unit and integration tests
