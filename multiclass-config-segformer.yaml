@@ -24,12 +24,15 @@ join_masks:
   evaluation_enabled: true
 
 data:
+  spread_inoculum:
+    enabled: true
+    allow_repetition: true
   image_extensions: [".png", ".jpg", ".jpeg", ".tif", ".tiff"]
-  num_workers: 16
+  num_workers: 4
   persistent_workers: false
-  prefetch_factor:  4
+  prefetch_factor:  2
   pin_memory: true
-  batch_size:  4
+  batch_size:  8
   train_patch_cache:
     enabled: true
 
@@ -71,9 +74,9 @@ validation:
     composite_metrics:
       balanced:
         weights:
-          dice_loci_per_image: 0.3333333333333333
-          dice_inoculum_per_image: 0.3333333333333333
-          cldice_per_image: 0.3333333333333333
+          dice_loci_per_image: 0.4
+          dice_inoculum_per_image: 0.2
+          cldice_per_image: 0.4
     soft_cldice_foreground_only: true
 
 
@@ -130,6 +133,9 @@ model:
   upsampling: 4
 
 loss:
+  soft_skeleton_checkpointing:
+    enabled: true
+    iterations_per_checkpoint: 10
   iterations: 140
   name: multiclass_adaptive_patch_ce_dice_loci_cldice
   weighting: adaptive #fixed # adaptive # adaptive or fixed; both weight tables remain available
@@ -171,7 +177,7 @@ scheduler:
   name: reduce_on_plateau
   mode: min
   factor: 0.5
-  patience: 6
+  patience: 5
   threshold: 0.001
   threshold_mode: abs
   min_lr:

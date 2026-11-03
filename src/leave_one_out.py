@@ -184,10 +184,19 @@ def main() -> None:
     source.add_argument("--config")
     source.add_argument("--resume-run")
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--run-dir", type=Path, help="Exact new run directory (used by experiment queues)")
     args = parser.parse_args()
+    if args.run_dir is not None and args.resume_run:
+        parser.error("--run-dir cannot be combined with --resume-run")
     resume = Path(args.resume_run).resolve() if args.resume_run else None
     config = load_config(resume / "config.yaml" if resume else args.config or "leave-one-out.yaml")
     validate_config(config)
+    assigned_run = args.run_dir.resolve() if args.run_dir is not None else None
+    if assigned_run is not None:
+        if assigned_run.exists():
+            raise FileExistsError(f"Run directory already exists: {assigned_run}")
+        config["paths"]["runs_dir"] = str(assigned_run.parent)
+        config["paths"]["outputs_dir"] = str(assigned_run / "outputs")
     import logging
     inputs = prepare_training_inputs(config, logging.getLogger(__name__), discover_only=True)
     manifest = build_manifest(config, inputs.original_records)
@@ -204,7 +213,9 @@ def main() -> None:
                                       "test_images": len(group["test"])} for group in manifest["outer_groups"]]}, indent=2))
         return
     from src.train import create_run_dir, configure_torch_multiprocessing, resolve_device
-    run = resume or create_run_dir(Path(config["paths"]["runs_dir"]), config["project"]["name"])
+    if assigned_run is not None:
+        assigned_run.mkdir(parents=True, exist_ok=False)
+    run = assigned_run or resume or create_run_dir(Path(config["paths"]["runs_dir"]), config["project"]["name"])
     if resume:
         if json.loads((run / "split_manifest.json").read_text()) != manifest or (run / "metadata.csv").read_bytes() != metadata:
             raise ValueError("Saved metadata or split membership differs from current inputs.")

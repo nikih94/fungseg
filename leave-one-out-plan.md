@@ -1,9 +1,25 @@
 # Leave-one-group-out evaluation: nested and fast
 
+
+The queue dispatches `split.mode: leave_one_group_out` configs to `src.leave_one_out` automatically, with holdout-specific preflight and completion checks. Use the local `experiments/hrnet-leave-one-out/` group to run medium then strain sequentially:
+
+```bash
+venv/bin/python -m src.run_experiments hrnet-leave-one-out --skip-comparison --validate-only
+venv/bin/python -m src.run_experiments hrnet-leave-one-out --skip-comparison
+```
+
+`--skip-comparison` suppresses queue comparisons both after each success and at queue end. Each leave-one-out run still produces its own outer-group evaluation reports. A completed holdout run is checked using its manifest, completed stages, refit checkpoints, and held-out image metrics instead of `cv_summary.json`. Failed queue attempts restart in fresh directories; manual stage resume remains available through `src.leave_one_out --resume-run`. The dedicated CLI also accepts `--run-dir` for a new exact destination, mutually exclusive with `--resume-run`.
+
+The HRNet holdout recipes enable `loss.soft_skeleton_checkpointing` to reduce soft-clDice activation memory through recomputation, preserving the loss and batch size. Per-crop iteration counts can exceed the base iteration count, so successful dataset preflight does not guarantee that every training batch fits GPU memory.
+
 ## Implemented modes and default configuration
 
-The nested workflow below is retained in full. `leave-one-out.yaml` defaults to
-`leave_one_out.mode: fast`; `split.group_column` selects the held-out groups and `train.epochs` sets the training budget.
+The nested workflow below is retained in full. The current HRNetV2-W48/FCN recipes
+are `leave-one-out-hrnet-medium.yaml` and `leave-one-out-hrnet-strain.yaml`, initialized
+from the all-model-eval W48 configuration while retaining the existing holdout policy.
+They differ only in `split.group_column` and default to `leave_one_out.mode: fast`.
+`train.epochs` sets the training budget. The original `leave-one-out.yaml` remains
+the legacy SegFormer recipe and the CLI fallback.
 Changing the mode to `nested` enables the original workflow; an omitted mode also
 defaults to `nested`. Use `strain` to hold out strains or `medium` to hold out media.
 
@@ -116,8 +132,10 @@ leave_one_out:
 ### CLI and splitting
 
 ```bash
-venv/bin/python -m src.leave_one_out --config leave-one-out.yaml --validate-only
-venv/bin/python -m src.leave_one_out --config leave-one-out.yaml
+venv/bin/python -m src.leave_one_out --config leave-one-out-hrnet-medium.yaml --validate-only
+venv/bin/python -m src.leave_one_out --config leave-one-out-hrnet-strain.yaml --validate-only
+venv/bin/python -m src.leave_one_out --config leave-one-out-hrnet-medium.yaml
+venv/bin/python -m src.leave_one_out --config leave-one-out-hrnet-strain.yaml
 venv/bin/python -m src.leave_one_out --resume-run <run-directory>
 ```
 

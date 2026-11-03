@@ -532,7 +532,7 @@ class FinalCropIterationRegressionTests(unittest.TestCase):
             objective = build_loss(training["loss"])
             with patch("src.train.build_model", return_value=TinyModel()), \
                  patch("src.train.build_loss", return_value=objective), \
-                 patch("src.train.get_train_transforms", return_value=get_val_transforms()), \
+                 patch("src.data.training_setup.get_train_transforms", return_value=get_val_transforms()), \
                  patch.object(objective, "forward_with_components", wraps=objective.forward_with_components) as observed:
                 run_training_stage(
                     training, [original], SplitDefinition(["image"], [], []),

@@ -10,20 +10,18 @@ from datetime import datetime
 from pathlib import Path
 
 import torch
-from torch.utils.data import ConcatDataset, DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 
-from src.data.dataset import SegmentationPatchDataset, get_train_transforms
 from src.data.patch_cache import (
-    CachedSegmentationPatchDataset,
     build_epoch_training_crop_records,
     build_static_patch_cache,
     build_static_validation_patch_cache,
 )
-from src.data.fives import FivesPatchDataset
 from src.data.folds import SplitDefinition
 from src.data.training_setup import (
     SOFT_CLDICE_LOSS_NAMES, _as_split_definition, build_splits, prepare_training_inputs,
+    build_training_loader_factory, make_loader, combine_training_datasets,
+    TORCH_SHARING_STRATEGY, configure_torch_multiprocessing,
 )
 from src.data.sampling import patch_distribution
 from src.engine.trainer import Trainer, best_checkpoint_specs
@@ -41,50 +39,6 @@ from src.utils.run_resume import (
     append_resume_history, atomic_json, clean_incomplete_folds,
     contiguous_completed_folds, read_csv_rows, validate_completed_fold,
 )
-
-
-TORCH_SHARING_STRATEGY = "file_system"
-
-
-def configure_torch_multiprocessing() -> str:
-    torch.multiprocessing.set_sharing_strategy(TORCH_SHARING_STRATEGY)
-    return torch.multiprocessing.get_sharing_strategy()
-
-
-def _worker_init_fn(_: int) -> None:
-    torch.multiprocessing.set_sharing_strategy(TORCH_SHARING_STRATEGY)
-    worker_info = torch.utils.data.get_worker_info()
-    if worker_info is not None:
-        _seed_dataset_transforms(
-            worker_info.dataset,
-            seed=int(torch.initial_seed() % (2**32)),
-        )
-
-
-def _seed_dataset_transforms(dataset: Dataset, seed: int) -> None:
-    """Seed each distinct Albumentations pipeline in a worker deterministically."""
-    pending = [dataset]
-    seen_datasets: set[int] = set()
-    seen_transforms: set[int] = set()
-    transform_index = 0
-
-    while pending:
-        current = pending.pop()
-        if id(current) in seen_datasets:
-            continue
-        seen_datasets.add(id(current))
-
-        transforms = getattr(current, "transforms", None)
-        if transforms is not None and id(transforms) not in seen_transforms:
-            set_random_seed = getattr(transforms, "set_random_seed", None)
-            if callable(set_random_seed):
-                set_random_seed(int((seed + transform_index) % (2**32)))
-                transform_index += 1
-            seen_transforms.add(id(transforms))
-
-        children = getattr(current, "datasets", None)
-        if children is not None:
-            pending.extend(children)
 
 
 def _collect_optional_metric(values: list[float | None]) -> tuple[float | None, float | None]:
@@ -376,41 +330,6 @@ def resolve_device(device_name: str) -> torch.device:
     return torch.device("cpu")
 
 
-def make_loader(
-    dataset,
-    batch_size: int,
-    num_workers: int,
-    pin_memory: bool,
-    shuffle: bool,
-    persistent_workers: bool,
-    prefetch_factor: int | None,
-    drop_last: bool = False,
-) -> DataLoader:
-    loader_kwargs = {
-        "dataset": dataset,
-        "batch_size": batch_size,
-        "shuffle": shuffle,
-        "num_workers": num_workers,
-        "pin_memory": pin_memory,
-        "drop_last": drop_last,
-    }
-    if num_workers > 0:
-        loader_kwargs["persistent_workers"] = persistent_workers
-        loader_kwargs["worker_init_fn"] = _worker_init_fn
-        if prefetch_factor is not None:
-            loader_kwargs["prefetch_factor"] = prefetch_factor
-    return DataLoader(**loader_kwargs)
-
-
-def combine_training_datasets(
-    fungal_dataset: Dataset,
-    fives_dataset: Dataset | None,
-) -> Dataset:
-    if fives_dataset is None:
-        return fungal_dataset
-    return ConcatDataset([fungal_dataset, fives_dataset])
-
-
 def create_run_dir(runs_root: Path, project_name: str) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = runs_root / f"{project_name}_{timestamp}"
@@ -678,41 +597,6 @@ def run_training_stage(
             ", ".join(record.source_id for record in full_image_val_originals),
         )
 
-        train_transforms = get_train_transforms(
-            data_cfg.get("image_size"),
-            augmentations_config=augmentations_cfg,
-            seed=int(config["train"]["seed"]),
-        )
-        train_dataset = SegmentationPatchDataset(
-            records=train_patch_records,
-            mask_threshold=int(patching_cfg["mask_threshold"]),
-            transforms=train_transforms,
-            image_resampling=str(patching_cfg.get("image_resampling", "lanczos")),
-            mask_resampling=str(patching_cfg.get("mask_resampling", "foreground_preserving")),
-            segmentation_mode=segmentation_mode,
-            target_weight_builder=target_weight_builder,
-            merge_join_masks=merge_join_masks,
-            soft_cldice_iterations=soft_cldice_iterations,
-            default_soft_cldice_iterations=int(config["loss"]["iterations"]),
-        )
-        fives_dataset = (
-            FivesPatchDataset(
-                records=fives_patch_records,
-                mask_threshold=int(patching_cfg["mask_threshold"]),
-                transforms=train_transforms,
-                segmentation_mode=segmentation_mode,
-                target_weight_builder=target_weight_builder,
-                soft_cldice_iterations=(
-                    {}
-                    if soft_cldice_iterations is not None or compute_static_iterations
-                    else None
-                ),
-                default_soft_cldice_iterations=int(config["loss"]["iterations"]),
-            )
-            if fives_patch_records
-            else None
-        )
-
         fold_static_records = (
             [
                 record for record in static_cache.records
@@ -782,54 +666,12 @@ def run_training_stage(
         }
         save_json(fold_dir / "patch_distribution.json", patch_diagnostics)
 
-        def make_train_loader_for_epoch(epoch: int) -> DataLoader:
-            if static_cache is not None:
-                epoch_records = build_epoch_training_crop_records(
-                    static_cache,
-                    train_sources,
-                    patching_cfg,
-                    epoch=epoch,
-                    base_seed=int(config["train"]["seed"]),
-                    fold_index=fold_index,
-                    segmentation_mode=segmentation_mode,
-                    merge_join_masks=merge_join_masks,
-                )
-                fungal_epoch_dataset = CachedSegmentationPatchDataset(
-                    epoch_records,
-                    static_cache,
-                    train_transforms,
-                    segmentation_mode,
-                    int(patching_cfg["mask_threshold"]),
-                    merge_join_masks,
-                    target_weight_builder,
-                    soft_cldice_iterations,
-                    int(config["loss"]["iterations"]),
-                )
-            else:
-                epoch_records = build_patch_records(
-                    train_originals,
-                    patching_cfg,
-                    phase="train",
-                    epoch=epoch,
-                    base_seed=int(config["train"]["seed"]),
-                )
-                train_dataset.set_records(epoch_records)
-                fungal_epoch_dataset = train_dataset
-            return make_loader(
-                combine_training_datasets(fungal_epoch_dataset, fives_dataset),
-                batch_size=int(data_cfg["batch_size"]),
-                num_workers=int(data_cfg["num_workers"]),
-                pin_memory=bool(data_cfg["pin_memory"]),
-                shuffle=True,
-                persistent_workers=bool(data_cfg.get("persistent_workers", False)),
-                prefetch_factor=(
-                    int(data_cfg["prefetch_factor"])
-                    if data_cfg.get("prefetch_factor") is not None
-                    else None
-                ),
-                drop_last=bool(data_cfg.get("drop_last", False)),
-            )
-
+        make_train_loader_for_epoch = build_training_loader_factory(
+            config, original_records, train_sources, logger,
+            static_cache=static_cache, fives_patch_records=fives_patch_records,
+            soft_cldice_iterations=soft_cldice_iterations, fold_index=fold_index,
+            train_patch_records=train_patch_records,
+        )
 
         model = build_model(config["model"]).to(device)
         loss_fn = build_loss(config["loss"])

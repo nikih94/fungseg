@@ -37,6 +37,7 @@ class PatchRecord:
     scale_label: str = "normal"
     source_crop_size: int | None = None
     mask_paths: dict[str, Path] | None = None
+    has_inoculum: bool = False
 
 
 def build_original_image_records(pairs: Iterable[tuple[Path, Path | dict[str, Path]]]) -> list[OriginalImageRecord]:
@@ -522,6 +523,10 @@ def build_patch_records(
                         scale_label=scale_label,
                         source_crop_size=int(round(patch_size * scale)),
                         mask_paths=record.mask_paths,
+                        has_inoculum=bool(
+                            record.mask_paths and "inoculum" in mask_names
+                            and (mask_patches[mask_names.index("inoculum")] > mask_threshold).any()
+                        ),
                         foreground_pixels=foreground_pixels,
                         is_background_only=foreground_pixels == 0,
                     )

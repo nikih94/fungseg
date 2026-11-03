@@ -1,4 +1,4 @@
-"""Run all YAML training configs in one experiments/ subfolder sequentially."""
+"""Run all YAML training configs recursively in one experiments/ group sequentially."""
 from __future__ import annotations
 
 import argparse
@@ -13,9 +13,12 @@ def main() -> int:
     parser.add_argument("--validate-only", action="store_true", help="Check every config and its data, without training")
     parser.add_argument("--timeout-hours", type=float, help="Maximum hours per training process (default: unlimited)")
     parser.add_argument("--force", action="store_true", help="Rerun configs with recorded successes")
+    parser.add_argument("--skip-comparison", action="store_true",
+                        help="Skip queue comparison reports after successes and at queue end (use for leave-one-out groups)")
     args = parser.parse_args()
     try:
-        return run_queue(args.group, validate_only=args.validate_only, timeout_hours=args.timeout_hours, force=args.force)
+        return run_queue(args.group, validate_only=args.validate_only, timeout_hours=args.timeout_hours,
+                         force=args.force, skip_comparison=args.skip_comparison)
     except KeyboardInterrupt:
         print("Experiment queue interrupted.", file=sys.stderr)
         return 130

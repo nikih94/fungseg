@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 from copy import deepcopy
+from contextlib import ExitStack
 import gc
 import json
 from pathlib import Path
@@ -17,10 +18,10 @@ from src.utils.config import load_config
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGS = {
-    "SegFormer": "multiclass-config-segformer.yaml",
-    "DeepLabV3+": "multiclass-config-deeplabV3+.yaml",
-    "UNet++": "multiclass-config.yaml",
-    "HRNet": "multiclass-config-HRNet.yaml",
+    "SegFormer": "experiments/all-model-eval/segformer/segformer-b3.yaml",
+    "DeepLabV3+": "experiments/all-model-eval/deeplabV3+/deeplabv3plus-resnet50.yaml",
+    "UNet++": "experiments/all-model-eval/unet++/unetplusplus-resnet50.yaml",
+    "HRNet": "experiments/all-model-eval/hrnet/hrnetv2-w32-fcn.yaml",
 }
 VARIANTS = (
     [("SegFormer", f"B{i}", "segformer", f"mit_b{i}") for i in range(4)]
@@ -171,39 +172,170 @@ def write_results(rows: list[dict], output_dir: Path, patch_size: int, device: t
              "|---|---|---:|---:|---:|---:|---|---|"]
     keys = ("model", "backbone", "encoder_params", "total_params", "gflops", "peak_vram_gib", "status", "notes")
     lines.extend("| " + " | ".join(cell(row[k]) for k in keys) + " |" for row in rows)
+    if rows and "training_status" in rows[0]:
+        settings = rows[0]
+        lines.extend([
+            "", "### One-epoch training CUDA memory", "",
+            f"Epoch 1, fold 0; requested batch size {settings['training_batch_size']}; "
+            f"{settings['training_precision']}; input {settings['training_patch_size']}x{settings['training_patch_size']}; "
+            f"seed {settings['training_seed']}.",
+            "Each model uses a fresh process and optimizer with the same base-config training recipe and source membership.",
+            "Peaks include weights, activations, loss, training metrics, gradients and optimizer state, including the first step.",
+            "Allocated/reserved are absolute PyTorch CUDA allocator peaks, not total GPU usage from nvidia-smi. "
+            "No training warmup, validation, checkpoint saving or scheduler stepping. Failed epochs have no successful peak.",
+            "The full effective training recipe and source membership fingerprint are recorded in the CSV.", "",
+            "| Model | Backbone | Training allocated (GiB) | Training reserved (GiB) | Completed batches | Completed samples | Min batch | Max batch | Input CxHxW | Training status | Notes |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---|---|---|",
+        ])
+        training_keys = ("model", "backbone", "training_peak_allocated_gib", "training_peak_reserved_gib",
+                         "training_completed_batches", "training_completed_samples", "training_min_batch_size",
+                         "training_max_batch_size", "training_input_shape", "training_status", "training_notes")
+        lines.extend("| " + " | ".join(cell(row[k]) for k in training_keys) + " |" for row in rows)
     markdown = "\n".join(lines) + "\n"
     (output_dir / "model_complexity.md").write_text(markdown, encoding="utf-8")
     return markdown
 
 
-def main() -> None:
+def write_checkpoint_sweep(rows: list[dict], output_dir: Path) -> None:
+    """Persist after every variant, including failed and incomplete epochs."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    baseline = rows[0]
+    for row in rows:
+        for metric in ("peak_allocated_gib", "peak_reserved_gib", "elapsed_seconds"):
+            key = "training_" + metric
+            row[metric + "_vs_baseline"] = (
+                row[key] / baseline[key]
+                if baseline["training_complete"] and row["training_complete"]
+                and isinstance(baseline[key], (int, float)) and baseline[key] > 0 else ""
+            )
+    stem = output_dir / "soft_skeleton_checkpoint_sweep"
+    stem.with_suffix(".json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+    with stem.with_suffix(".csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({key: json.dumps(value, sort_keys=True) if isinstance(value, (dict, list)) else value
+                         for key, value in row.items()} for row in rows)
+    keys = ("variant", "training_status", "training_complete", "training_completed_batches",
+            "training_completed_samples", "training_peak_allocated_gib", "training_peak_reserved_gib",
+            "training_elapsed_seconds", "training_samples_per_second", "peak_allocated_gib_vs_baseline",
+            "elapsed_seconds_vs_baseline", "training_notes")
+    lines = ["One complete epoch per variant; exact configured model and training recipe, first split, fresh CUDA process.",
+             "Setup, validation, test evaluation, profiling and checkpoint saving are excluded. Epoch time includes data loading and training metrics.",
+             "Incomplete epochs have partial peaks only in CSV/JSON and no throughput or baseline ratios. Ratios require both epochs to complete.",
+             "Iteration histograms count all encountered samples, including a failed batch; zero-weight losses may skip skeletonization.",
+             "A successful first epoch does not guarantee later epochs fit GPU memory.", "",
+             "| " + " | ".join(keys) + " |", "| " + " | ".join(["---"] * len(keys)) + " |"]
+    for row in rows:
+        lines.append("| " + " | ".join(str(row.get(key, "")).replace("|", "\\|").replace("\n", " ") for key in keys) + " |")
+    stem.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_checkpoint_sweep(config: dict, chunks: list[int], device: torch.device, output_dir: Path) -> list[dict]:
+    from dataclasses import replace
+    from src.analysis.training_memory import benchmark_training_variant, prepare_training_benchmark, training_config
+
+    effective = training_config(config, None, None)
+    rows = []
+    with prepare_training_benchmark(effective) as benchmark:
+        for chunk in [None, *dict.fromkeys(chunks)]:
+            variant_config = deepcopy(effective)
+            settings = dict(enabled=chunk is not None, iterations_per_checkpoint=chunk or 10)
+            variant_config["loss"]["soft_skeleton_checkpointing"] = settings
+            metadata = deepcopy(benchmark.metadata)
+            recipe = json.loads(metadata["training_config"])
+            recipe["loss"] = variant_config["loss"]
+            metadata["training_config"] = json.dumps(recipe, sort_keys=True)
+            variant = replace(benchmark, config=variant_config, metadata=metadata)
+            label = "baseline" if chunk is None else f"chunk-{chunk}"
+            print(f"Training checkpoint sweep {label} for one epoch...", flush=True)
+            row = benchmark_training_variant(variant, deepcopy(config["model"]), device)
+            row.update(variant=label, soft_skeleton_checkpointing=settings,
+                       model_config=deepcopy(config["model"]))
+            rows.append(row)
+            write_checkpoint_sweep(rows, output_dir)
+    return rows
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--patch-size", type=int)
+    parser.add_argument("--soft-skeleton-checkpoint-sweep", nargs="+", type=int, metavar="CHUNK")
+    parser.add_argument("--training-vram", action="store_true",
+                        help="Also measure one real training epoch per variant on CUDA using the first split.")
+    parser.add_argument("--batch-size", type=int,
+                        help="Training batch size; defaults to data.batch_size. Requires --training-vram.")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/model_complexity"))
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--model-config", action="append", default=[], metavar="ARCH=PATH",
                         help="Override an architecture YAML, e.g. 'SegFormer=experiment.yaml'")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    for item in args.model_config:
+        label, sep, path = item.partition("=")
+        if not sep or not label or not path:
+            parser.error("--model-config requires ARCH=PATH")
+    if args.batch_size is not None and (not args.training_vram or args.batch_size <= 0):
+        parser.error("--batch-size must be positive and requires --training-vram")
+    if args.patch_size is not None and args.patch_size <= 0:
+        parser.error("patch size must be positive")
+    try:
+        device = torch.device(args.device)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
+    if device.type not in {"cpu", "cuda"} or (device.type == "cuda" and not torch.cuda.is_available()):
+        parser.error("device must be CPU or an available CUDA device")
+    if device.type == "cuda" and device.index is not None and device.index >= torch.cuda.device_count():
+        parser.error("CUDA device index is unavailable")
+    if args.soft_skeleton_checkpoint_sweep is not None:
+        if device.type != "cuda":
+            parser.error("--soft-skeleton-checkpoint-sweep requires CUDA")
+        if any(value <= 0 for value in args.soft_skeleton_checkpoint_sweep):
+            parser.error("checkpoint chunk sizes must be positive")
+        if args.model_config or args.patch_size is not None or args.batch_size is not None or args.training_vram:
+            parser.error("checkpoint sweep uses the exact config; model/patch/batch overrides and --training-vram are incompatible")
+    if args.training_vram and device.type != "cuda":
+        parser.error("--training-vram requires an available CUDA device")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
     config = load_config(args.config)
     patch_size = args.patch_size if args.patch_size is not None else int(config["patching"]["patch_size"])
     if patch_size <= 0:
-        parser.error("patch size must be positive")
+        raise ValueError("patch size must be positive")
     device = torch.device(args.device)
-    if device.type not in {"cpu", "cuda"} or (device.type == "cuda" and not torch.cuda.is_available()):
-        parser.error("device must be CPU or an available CUDA device")
+    if args.soft_skeleton_checkpoint_sweep is not None:
+        run_checkpoint_sweep(config, args.soft_skeleton_checkpoint_sweep, device, args.output_dir)
+        return
     overrides = {}
     for item in args.model_config:
         label, sep, path = item.partition("=")
         if not sep:
-            parser.error("--model-config requires ARCH=PATH")
+            raise ValueError("--model-config requires ARCH=PATH")
         overrides[label] = Path(path)
     configs = model_configs(config, overrides)
     rows = []
-    for variant in VARIANTS:
-        print(f"Benchmarking {variant[0]} {variant[1]}...", flush=True)
-        rows.append(benchmark_variant(variant, configs[variant[0]], patch_size, device))
-        write_results(rows, args.output_dir, patch_size, device)
+    with ExitStack() as stack:
+        benchmark = None
+        if args.training_vram:
+            from src.analysis.training_memory import (
+                benchmark_training_variant, prepare_training_benchmark, training_config,
+            )
+            effective = training_config(config, args.patch_size, args.batch_size)
+            print("Preparing first-split training data for one-epoch VRAM measurements...", flush=True)
+            benchmark = stack.enter_context(prepare_training_benchmark(effective))
+        for variant in VARIANTS:
+            print(f"Benchmarking {variant[0]} {variant[1]}...", flush=True)
+            row = benchmark_variant(variant, configs[variant[0]], patch_size, device)
+            if benchmark is not None:
+                print(f"Training {variant[0]} {variant[1]} for one epoch...", flush=True)
+                model_config = deepcopy(configs[variant[0]])
+                model_config.update(name=variant[2], encoder_name=variant[3])
+                row.update(benchmark_training_variant(benchmark, model_config, device))
+            rows.append(row)
+            write_results(rows, args.output_dir, patch_size, device)
     print(write_results(rows, args.output_dir, patch_size, device))
 
 

@@ -24,7 +24,7 @@ class ModelComplexityTests(unittest.TestCase):
         torch.set_num_threads(cls.threads)
 
     def test_all_variants_shape_and_counts(self):
-        configs = model_configs(load_config('multiclass-config.yaml'))
+        configs = model_configs(load_config('experiments/all-model-eval/unet++/unetplusplus-resnet50.yaml'))
         for label, backbone, name, encoder in VARIANTS:
             with self.subTest(model=label, backbone=backbone):
                 config = dict(configs[label], name=name, encoder_name=encoder, encoder_weights=None)
@@ -38,7 +38,7 @@ class ModelComplexityTests(unittest.TestCase):
                 del model
 
     def test_pretraining_and_error_exports(self):
-        configs = model_configs(load_config('multiclass-config.yaml'))
+        configs = model_configs(load_config('experiments/all-model-eval/unet++/unetplusplus-resnet50.yaml'))
         self.assertTrue(all(c['encoder_weights'] == 'imagenet' for c in configs.values()))
         rows = []
         for error, expected in [(ValueError('unsupported fixture'), 'unsupported'),

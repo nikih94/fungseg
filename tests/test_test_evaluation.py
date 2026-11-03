@@ -50,6 +50,9 @@ class TestEvaluationTests(unittest.TestCase):
             root = Path(temp_dir)
             config = self._make_config(root)
             config["split"]["mode"] = "csv_kfold"
+            config["validation"] = {"full_image": {"composite_metrics": {
+                "balanced": {"weights": {"dice_per_image": .7, "cldice_per_image": .3}}
+            }}}
             output_dir = root / "test-evaluation"
 
             def predictor(*_args):
@@ -68,6 +71,7 @@ class TestEvaluationTests(unittest.TestCase):
 
             self.assertEqual(result["num_test_images"], 1)
             self.assertAlmostEqual(result["mean_dice"], 1.0)
+            self.assertAlmostEqual(result["mean_balanced"], 1.0)
             self.assertAlmostEqual(result["mean_f1"], 1.0)
             self.assertTrue((output_dir / "masks" / "test_mask.png").is_file())
             self.assertTrue((output_dir / "overlays" / "test_overlay.png").is_file())
@@ -79,6 +83,7 @@ class TestEvaluationTests(unittest.TestCase):
                 "f1",
                 "cldice",
                 "predicted_foreground_fraction",
+                "balanced",
             ):
                 self.assertTrue((output_dir / f"{metric_name}_by_threshold.png").is_file())
             with (output_dir / "test_metrics.csv").open(newline="", encoding="utf-8") as handle:

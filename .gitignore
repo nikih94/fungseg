@@ -20,7 +20,9 @@ runs/
 outputs/
 checkpoints/
 inference-output/
-experiments/
+/experiments/*
+!/experiments/README.md
+!/experiments/all-model-eval/
 
 
 #temporal

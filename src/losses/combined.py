@@ -50,8 +50,11 @@ class BCEDiceSoftCLDiceLoss(nn.Module):
         iterations: int = 5,
         smooth: float = 1e-6,
         cldice_smooth: float = 1.0,
+        *,
+        soft_skeleton_checkpointing: dict | None = None,
     ) -> None:
         super().__init__()
+        self.soft_skeleton_checkpointing = soft_skeleton_checkpointing
         self.bce_weight = bce_weight
         self.dice_weight = dice_weight
         self.soft_cldice_weight = soft_cldice_weight
@@ -63,6 +66,7 @@ class BCEDiceSoftCLDiceLoss(nn.Module):
         self.soft_cldice = SoftCLDiceLoss(
             iterations=iterations,
             smooth=cldice_smooth,
+            soft_skeleton_checkpointing=soft_skeleton_checkpointing,
         )
 
     def forward(
@@ -106,8 +110,12 @@ class TverskyLoss(nn.Module):
 
 
 class CLDiceLoss(nn.Module):
-    def __init__(self, iterations: int = 3, smooth: float = 1.0) -> None:
+    def __init__(
+        self, iterations: int = 3, smooth: float = 1.0,
+        *, soft_skeleton_checkpointing: dict | None = None,
+    ) -> None:
         super().__init__()
+        self.soft_skeleton_checkpointing = soft_skeleton_checkpointing
         self.iterations = iterations
         self.smooth = smooth
 
@@ -123,12 +131,17 @@ class CLDiceLoss(nn.Module):
             probabilities, targets,
             self.iterations if soft_cldice_iterations is None else soft_cldice_iterations,
             self.smooth, soft_cldice_sample_mask,
+            soft_skeleton_checkpointing=self.soft_skeleton_checkpointing,
         )
 
 
 class SoftCLDiceLoss(nn.Module):
-    def __init__(self, iterations: int = 3, smooth: float = 1.0) -> None:
+    def __init__(
+        self, iterations: int = 3, smooth: float = 1.0,
+        *, soft_skeleton_checkpointing: dict | None = None,
+    ) -> None:
         super().__init__()
+        self.soft_skeleton_checkpointing = soft_skeleton_checkpointing
         self.iterations = iterations
         self.smooth = smooth
 
@@ -144,6 +157,7 @@ class SoftCLDiceLoss(nn.Module):
             probabilities, targets,
             self.iterations if soft_cldice_iterations is None else soft_cldice_iterations,
             self.smooth, soft_cldice_sample_mask,
+            soft_skeleton_checkpointing=self.soft_skeleton_checkpointing,
         )
 
 
@@ -157,12 +171,18 @@ class TverskySoftCLDiceLoss(nn.Module):
         iterations: int = 3,
         smooth: float = 1e-6,
         cldice_smooth: float = 1.0,
+        *,
+        soft_skeleton_checkpointing: dict | None = None,
     ) -> None:
         super().__init__()
+        self.soft_skeleton_checkpointing = soft_skeleton_checkpointing
         self.tversky_weight = tversky_weight
         self.soft_cldice_weight = soft_cldice_weight
         self.tversky = TverskyLoss(alpha=alpha, beta=beta, smooth=smooth)
-        self.soft_cldice = SoftCLDiceLoss(iterations=iterations, smooth=cldice_smooth)
+        self.soft_cldice = SoftCLDiceLoss(
+            iterations=iterations, smooth=cldice_smooth,
+            soft_skeleton_checkpointing=soft_skeleton_checkpointing,
+        )
 
     def forward(
         self,
@@ -185,10 +205,12 @@ def masked_soft_cldice_loss(
     iterations: int | torch.Tensor,
     smooth: float,
     sample_mask: torch.Tensor | None,
+    *, soft_skeleton_checkpointing: dict | None = None,
 ) -> torch.Tensor:
     if sample_mask is None:
         return 1.0 - soft_cldice_scores_from_probabilities(
-            probabilities, targets, iterations=iterations, smooth=smooth
+            probabilities, targets, iterations=iterations, smooth=smooth,
+            soft_skeleton_checkpointing=soft_skeleton_checkpointing,
         ).mean()
     selected = sample_mask.to(device=targets.device, dtype=torch.bool)
     if not bool(selected.any().item()):
@@ -196,7 +218,8 @@ def masked_soft_cldice_loss(
     if isinstance(iterations, torch.Tensor):
         iterations = iterations[selected]
     scores = soft_cldice_scores_from_probabilities(
-        probabilities[selected], targets[selected], iterations=iterations, smooth=smooth
+        probabilities[selected], targets[selected], iterations=iterations, smooth=smooth,
+        soft_skeleton_checkpointing=soft_skeleton_checkpointing,
     )
     return (1.0 - scores).sum() / targets.shape[0]
 
@@ -206,10 +229,12 @@ def soft_cldice_from_probabilities(
     targets: torch.Tensor,
     iterations: int | torch.Tensor = 3,
     smooth: float = 1.0,
+    *, soft_skeleton_checkpointing: dict | None = None,
 ) -> torch.Tensor:
     """Differentiable clDice loss for probabilities that are already normalized."""
     return 1.0 - soft_cldice_scores_from_probabilities(
-        probabilities, targets, iterations=iterations, smooth=smooth
+        probabilities, targets, iterations=iterations, smooth=smooth,
+        soft_skeleton_checkpointing=soft_skeleton_checkpointing,
     ).mean()
 
 
@@ -222,8 +247,11 @@ class MulticlassCEDiceLociCLDiceLoss(nn.Module):
         iterations: int = 30,
         smooth: float = 1e-6,
         cldice_smooth: float = 1.0,
+        *,
+        soft_skeleton_checkpointing: dict | None = None,
     ) -> None:
         super().__init__()
+        self.soft_skeleton_checkpointing = soft_skeleton_checkpointing
         self.cross_entropy_weight = cross_entropy_weight
         self.dice_weight = dice_weight
         self.loci_cldice_weight = loci_cldice_weight
@@ -272,6 +300,7 @@ class MulticlassCEDiceLociCLDiceLoss(nn.Module):
             selected_scores = soft_cldice_scores_from_probabilities(
                 p_loci[selected], y_loci[selected], iterations=iterations,
                 smooth=self.cldice_smooth,
+                soft_skeleton_checkpointing=self.soft_skeleton_checkpointing,
             )
             loci_cldice = (1.0 - selected_scores).sum() / targets.shape[0]
         else:
@@ -334,8 +363,11 @@ class MulticlassAdaptivePatchLoss(nn.Module):
         tversky_beta: float = 0.7,
         tversky_smooth: float = 1e-6,
         tversky_eps: float = 1e-7,
+        *,
+        soft_skeleton_checkpointing: dict | None = None,
     ) -> None:
         super().__init__()
+        self.soft_skeleton_checkpointing = soft_skeleton_checkpointing
         from segmentation_models_pytorch.losses import TverskyLoss as SMPTverskyLoss
 
         for name, value in (("alpha", tversky_alpha), ("beta", tversky_beta),
@@ -510,6 +542,7 @@ class MulticlassAdaptivePatchLoss(nn.Module):
                         iterations = iterations[selected]
                     losses = 1.0 - soft_cldice_scores_from_probabilities(
                         prediction, target, iterations=iterations, smooth=self.cldice_smooth,
+                        soft_skeleton_checkpointing=self.soft_skeleton_checkpointing,
                     )
                 elif index == 5:
                     losses = self._tversky_losses(prediction, target)
@@ -570,6 +603,8 @@ class MulticlassGeometryCEDiceLociCLDiceLoss(MulticlassCEDiceLociCLDiceLoss):
         iterations: int = 30,
         smooth: float = 1e-6,
         cldice_smooth: float = 1.0,
+        *,
+        soft_skeleton_checkpointing: dict | None = None,
     ) -> None:
         super().__init__(
             cross_entropy_weight=0.0,
@@ -578,6 +613,7 @@ class MulticlassGeometryCEDiceLociCLDiceLoss(MulticlassCEDiceLociCLDiceLoss):
             iterations=iterations,
             smooth=smooth,
             cldice_smooth=cldice_smooth,
+            soft_skeleton_checkpointing=soft_skeleton_checkpointing,
         )
         self.geometry_aware_ce_weight = geometry_aware_ce_weight
         self.soft_cldice_weight = soft_cldice_weight
@@ -630,7 +666,8 @@ class MulticlassGeometryCEDiceLociCLDiceLoss(MulticlassCEDiceLociCLDiceLoss):
             if isinstance(iterations, torch.Tensor):
                 iterations = iterations[selected]
             scores = soft_cldice_scores_from_probabilities(
-                p_loci[selected], y_loci[selected], iterations=iterations, smooth=self.cldice_smooth
+                p_loci[selected], y_loci[selected], iterations=iterations, smooth=self.cldice_smooth,
+                soft_skeleton_checkpointing=self.soft_skeleton_checkpointing,
             )
             loci_cldice = (1.0 - scores).sum() / targets.shape[0]
         else:

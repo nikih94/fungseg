@@ -619,6 +619,9 @@ class MulticlassPipelineTests(unittest.TestCase):
                 "test_evaluation": {"threshold_sweep": False},
                 "loss": {"cldice_smooth": 1.0},
             }
+            config["validation"] = {"full_image": {"composite_metrics": {"balanced": {"weights": {
+                "dice_loci_per_image": .4, "dice_inoculum_per_image": .2, "cldice_per_image": .4,
+            }}}}}
             with patch("src.inference.test_evaluation.resolve_test_records", return_value=[record]):
                 result = run_test_evaluation(
                     root / "best.pt", config, root / "evaluation", torch.device("cpu"),
@@ -632,7 +635,7 @@ class MulticlassPipelineTests(unittest.TestCase):
             self.assertEqual(result["threshold"], "argmax")
             with (root / "evaluation" / "test_metrics.csv").open(newline="") as handle:
                 rows = list(csv.DictReader(handle))
-            for name in ("f1_loci", "f1_inoculum", "precision_macro_foreground",
+            for name in ("balanced", "f1_loci", "f1_inoculum", "precision_macro_foreground",
                          "recall_macro_foreground", "f1_macro_foreground"):
                 self.assertAlmostEqual(result[f"mean_{name}"], 1.0)
                 self.assertAlmostEqual(float(rows[0][name]), 1.0)

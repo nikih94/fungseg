@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import math
 import statistics
+from pathlib import Path
 
 from src.schedulers.fixed import expand_schedule, validate_schedule
 
@@ -149,3 +150,65 @@ def stage_config(config: dict, seed: int, policy: dict | None = None) -> dict:
     else:
         result["checkpointing"]["primary"] = "balanced"
     return result
+
+
+def validate_run_artifacts(run: Path, config: dict) -> None:
+    """Check completed holdout stages before a queue records or reuses success."""
+    import csv
+    import json
+
+    state = json.loads((run / "run_state.json").read_text())
+    manifest = json.loads((run / "split_manifest.json").read_text())
+    if state.get("status") != "complete":
+        raise ValueError("Leave-one-out run is not complete")
+    if (manifest.get("mode") != config["leave_one_out"]["mode"]
+            or manifest.get("group_column") != config["split"]["group_column"]):
+        raise ValueError("Leave-one-out manifest does not match the configured workflow")
+    groups = manifest.get("outer_groups", [])
+    if len(groups) < 2 or len({group["directory"] for group in groups}) != len(groups):
+        raise ValueError("Missing or duplicate leave-one-out groups")
+
+    def require(directory, names):
+        for name in names:
+            if not (directory / name).is_file():
+                raise FileNotFoundError(f"Missing leave-one-out artifact: {directory / name}")
+
+    def stage(key, directory, names):
+        if not state.get("completed", {}).get(key):
+            raise ValueError(f"Incomplete leave-one-out stage: {key}")
+        require(directory, [*names, "stage_result.json"])
+
+    def evaluation(prefix, model, directory, source_ids):
+        folder = directory / "test-evaluation"
+        stage(f"{prefix}/evaluate/{model}", folder, ["summary.json", "test_metrics.csv"])
+        summary = json.loads((folder / "summary.json").read_text())
+        with (folder / "test_metrics.csv").open(newline="") as handle:
+            rows = [row for row in csv.DictReader(handle) if row.get("source_id") != "mean"]
+        if (not source_ids or len(rows) != len(source_ids)
+                or {row.get("source_id") for row in rows} != set(source_ids)
+                or summary.get("num_test_images") != len(source_ids)):
+            raise ValueError(f"Incomplete held-out image membership: {folder}")
+        for row in rows:
+            scores = [value for key, value in row.items()
+                      if key.startswith(("dice", "iou", "f1", "precision", "recall")) and value not in (None, "")]
+            if not scores or not all(math.isfinite(float(value)) for value in scores):
+                raise ValueError(f"No finite held-out image scores: {folder}, {row.get('source_id')}")
+
+    require(run, ["config.yaml", "metadata.csv", "comparison/report.json", "comparison/summary.csv"])
+    for group in groups:
+        prefix = group["directory"]
+        root = run / "outer_groups" / prefix
+        expected_folds = (int(config["cv"]["n_splits"]) if manifest["mode"] == "nested" else 0)
+        folds = group["inner"]
+        if len(folds) != expected_folds or {fold["fold"] for fold in folds} != set(range(expected_folds)):
+            raise ValueError(f"Incomplete inner-fold membership: {prefix}")
+        stage(f"{prefix}/policy", root / "policy", ["refit_policy.json", "fixed_lr_schedule.csv"])
+        stage(f"{prefix}/refit", root / "refit", ["final.pt", "metrics.csv", "metrics.json"])
+        evaluation(prefix, "refit", root / "refit", group["test"])
+        for fold in folds:
+            index = fold["fold"]
+            directory = root / "inner" / f"fold_{index}"
+            checkpoint = config["checkpointing"]["selections"]["balanced"]["filename"]
+            stage(f"{prefix}/inner/{index}", directory, [checkpoint, "metrics.csv", "metrics.json"])
+            if config["leave_one_out"]["evaluate_inner_checkpoints"]:
+                evaluation(prefix, f"inner_{index}", directory, group["test"])

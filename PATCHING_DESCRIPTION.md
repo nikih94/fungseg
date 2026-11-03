@@ -56,15 +56,23 @@ Training and test diagnostic records use `patching.filter_empty_patches`. Full-i
 | cached full-image validation | half-stride RGB stitching grid; strict `patch_size` loss subset | not applicable | not applicable | no | no | no |
 | test evaluation | deterministic; `patching.patch_size // 2` | not applicable | not applicable | no | no | no |
 | inference | deterministic; `patching.stride` | not applicable | not applicable | no | no | no |
-| post-training TracIn | strict `patch_size` grid; residual edges omitted | not applicable | not applicable | stratified by target category | no | configured fixed category quotas |
+| post-training TracIn | strict `patch_size` grid; residual edges omitted | not applicable | not applicable | all candidates or stratified by target category | no | quotas in stratified mode only |
 
 When `data.train_patch_cache.enabled` is true, training builds one atomic run-level uint8 memmap cache before the first fold. It contains the union of sources that appear in any fold training set, while each fold exposes only its own source IDs. RGB and applicable masks are stored separately so identical local coordinates are applied before multiclass composition. Epoch planning reads only cached masks for randomization, foreground filtering, and per-source background selection. The cache is reused by every epoch and fold, then removed after the run.
 
 When `validation.full_image.patch_cache.enabled` is true, each fold builds a separate atomic cache only for its selected validation sources. It stores exact model-sized RGB and composed-target patches at half-patch stride, full targets and optional join masks for stitched metrics, and per-patch adaptive Soft-clDice counts when enabled. It includes every grid position, including background. The cache is removed in fold cleanup; incomplete-fold resume removes stale data and rebuilds it. The direct validation path remains available for legacy configs. Test patch records and test evaluation are unchanged and do not use this cache.
 
+### Inoculum batch spreading
+
+`data.spread_inoculum.enabled` operates after epoch crop selection and filtering. Both direct `PatchRecord` and cached training crop records carry `has_inoculum`, measured from the final thresholded/resampled inoculum crop, not the source image or larger cache region. One pixel qualifies; loci may also be present. The sampler uses only current-fold training records, with auxiliary FIVES indices in the non-inoculum pool.
+
+With `data.drop_last: false`, every retained patch appears once, plus optional inoculum repeats. With repetition disabled, the ordinary ceiling batch count is retained and inoculum entries are spread evenly. With repetition enabled and inoculum available, for batch size `B > 1`, `I` inoculum crops and `O` other crops, batch count is `max(ceil((I + O) / B), ceil(O / (B - 1)))`. Inoculum repeats only until its entry count reaches the batch count; shuffled cycles use every inoculum crop before reusing it. Batches and positions are shuffled deterministically from training seed, fold, and epoch. Partial batches remain valid when `data.drop_last: false`. With `data.drop_last: true`, the same inoculum repetition plan is packed into full batches plus at most one incomplete batch, which is omitted before shuffling the emitted batches. The emitted batch count is `floor((I + O + repetitions) / B)`, and at most `B - 1` sample entries are dropped. Repetition still covers each emitted batch when inoculum is available; without repetition, scarce inoculum can cover only some emitted batches. A pool smaller than one full batch can yield an empty loader. Diagnostics report the original unique pool sizes, emitted repetitions and coverage, and `dropped_patches` (omitted sample entries). No-inoculum epochs warn and use ordinary batching, respecting `drop_last` and reporting its omitted remainder. Mixed pools with repetition and batch size one are rejected.
+
+Enabled spreading also protects inoculum through augmentation in both dataset paths: try random transforms up to three times, then fall back to deterministic output resizing and normalization. The fallback resizes each class's occupancy with adaptive max pooling and composes loci then inoculum, so even a tiny inoculum region survives. Loss weights and automatic skeleton metadata are calculated from the resulting target as usual. Validation/test geometry and target processing are unchanged.
+
 ## Post-training TracIn patching
 
-Post-training TracIn uses a separate grid. It reads only `patching.patch_size` from the saved training config and starts patches at `0, P, 2P, ...` on each axis. It omits a residual strip smaller than `P`; a source no larger than `P` contributes one padded patch. Consequently, selected patches never overlap and the training overlap, stride, and randomization settings do not affect analysis. Candidates are classified from the effective multiclass target as background, inoculum-only, loci-only, or loci-and-inoculum and sampled without replacement using `tracin-config.yaml`. One seeded manifest is built over the union of train/validation sources in every saved fold and then filtered by fold. The optional analysis cache stores only those selected RGB and target patches as uint8 memmaps and validates reuse with a manifest fingerprint.
+Post-training TracIn uses a separate grid. It reads only `patching.patch_size` from the saved training config and starts patches at `0, P, 2P, ...` on each axis. It omits a residual strip smaller than `P`; a source no larger than `P` contributes one padded patch. Consequently, selected patches never overlap and the training overlap, stride, and randomization settings do not affect analysis. Candidates are classified from the effective multiclass target as background, inoculum-only, loci-only, or loci-and-inoculum and selected using analysis `sampling.mode`: `stratified` (default) samples without replacement using configured quotas, while `all` retains every grid candidate including background. The dedicated `tracin-hrnet/tracin-config.yaml` uses `all`; this exhausts grid patches, not residual edge pixels. Mode is persisted and invalidates incompatible result reuse. One seeded manifest is built over the union of train/validation sources in every saved fold and then filtered by fold. The optional analysis cache stores only those selected RGB and target patches as uint8 memmaps and validates reuse with a manifest fingerprint.
 
 ## Dataset statistics patching
 
@@ -137,3 +145,19 @@ filtering, randomization, and optional FIVES patches retain their configured beh
 ### Shared source decoding and inference resizing
 
 All training and validation caches, direct datasets, TracIn patches, and inference use `src/utils/io.py:load_rgb_image`. For `I;16` TIFF sources, the high byte supplies the 8-bit intensity replicated into RGB. Inference interpolates predicted probabilities back to `patching.patch_size` before removing padding and averaging overlaps, including when `data.image_size` differs from the patch footprint.
+
+## Training VRAM benchmark
+
+`src.analysis.model_complexity --training-vram` uses the shared epoch-loader factory
+in `src/data/training_setup.py` with epoch 1 of the first configured fold. It retains
+ordinary cached/direct crop planning, foreground filtering, inoculum spreading,
+augmentation, optional FIVES, and per-mask soft-clDice iteration behavior. Validation
+and test sources do not enter the benchmark's training cache. `--patch-size`
+overrides crop size and any post-crop `data.image_size` resize together; configured
+stride and overlap are retained. Without an explicit override, a resize that differs
+from patch size is rejected. Reports include observed input dimensions and batch
+sizes; see the README's Model complexity benchmark section for measurement details.
+
+### Soft-skeleton checkpointing and patch geometry
+
+`loss.soft_skeleton_checkpointing` defaults to `{enabled: false, iterations_per_checkpoint: 10}`. Enabling it changes activation retention during differentiable prediction skeletonization only. Non-reentrant chunks preserve the initial skeleton, final partial chunk, float32 computation and complete gradients. Patch size, batch size, crop/augmentation geometry, per-target iteration counts, grouping and zero-weight skipping are unchanged. Targets and no-gradient validation use ordinary execution. The model-complexity checkpoint sweep reuses the first split and shared configured CPU cache with identical data seeds; see README for the CUDA command and incremental reports.

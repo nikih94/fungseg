@@ -34,6 +34,7 @@ from src.metrics.segmentation import (
     multiclass_metrics_from_masks,
     multiclass_predictions,
 )
+from src.metrics.composite import composite_score
 from src.metrics.loss_components import loss_component_metrics
 from src.models.wrappers import extract_logits
 from src.patching import OriginalImageRecord, _compute_positions, crop_and_pad_array
@@ -334,7 +335,7 @@ class Trainer:
                 if train_loader is None:
                     raise RuntimeError("A train DataLoader or train_loader_factory is required.")
 
-                train_metrics = self._run_epoch(train_loader, training=True, epoch=epoch, epochs=epochs)
+                train_metrics = self.train_one_epoch(train_loader, epoch=epoch, epochs=epochs)
                 if train_loader_factory is not None:
                     shutdown_dataloader(train_loader)
                     cleanup_dataloader_cache(train_loader)
@@ -741,6 +742,12 @@ class Trainer:
             )
         shutdown_dataloader(loader)
         return metrics
+
+    def train_one_epoch(self, loader: DataLoader, epoch: int = 1, epochs: int = 1) -> dict[str, float]:
+        """Run ordinary training batches without validation or persistence."""
+        if len(loader) == 0:
+            raise ValueError("Training loader has no batches; check filtering, batch size and drop_last.")
+        return self._run_epoch(loader, training=True, epoch=epoch, epochs=epochs)
 
     def _run_epoch(
         self,
@@ -1552,16 +1559,7 @@ class Trainer:
                 }
             else:
                 raise KeyError(f"Unknown composite validation metric: {name}")
-        missing = set(definition["weights"]) - set(base_metrics)
-        if missing:
-            raise ValueError(
-                f"Composite validation metric {name!r} requires unavailable "
-                f"metrics: {', '.join(sorted(missing))}."
-            )
-        return sum(
-            float(weight) * float(base_metrics[metric])
-            for metric, weight in definition["weights"].items()
-        )
+        return composite_score(name, definition, base_metrics)
 
     def _combined_full_image_score(self, dice: float, cldice: float) -> float:
         """Compatibility wrapper for tests and older direct Trainer construction."""

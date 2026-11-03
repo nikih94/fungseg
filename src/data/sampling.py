@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+import hashlib
+import math
+import random
 from typing import Any
 
 import torch
-from torch.utils.data import WeightedRandomSampler
+from torch.utils.data import Sampler, WeightedRandomSampler
 
 from src.patching import PatchRecord
 
@@ -94,3 +97,67 @@ def build_balanced_resolution_source_sampler(
         "effective_samples_per_bucket": effective_samples_by_bucket,
     }
     return sampler, diagnostics
+
+
+class InoculumBatchSampler(Sampler[list[int]]):
+    """Spread inoculum deterministically, optionally omitting one incomplete batch."""
+
+    def __init__(self, has_inoculum: list[bool], batch_size: int,
+                 allow_repetition: bool, *, seed: int, fold_index: int, epoch: int,
+                 drop_last: bool = False) -> None:
+        if batch_size < 1:
+            raise ValueError("spread_inoculum requires a positive batch size.")
+        digest = hashlib.sha256(f"{seed}:{fold_index}:{epoch}:inoculum".encode()).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "big"))
+        positive = [i for i, present in enumerate(has_inoculum) if present]
+        other = [i for i, present in enumerate(has_inoculum) if not present]
+        rng.shuffle(positive)
+        rng.shuffle(other)
+        n_positive = len(positive)
+        count = math.ceil(len(has_inoculum) / batch_size)
+        if allow_repetition and positive and other and batch_size == 1:
+            raise ValueError("spread_inoculum with repetition cannot cover mixed patches at batch_size=1.")
+        if allow_repetition and positive and batch_size > 1:
+            count = max(count, math.ceil(len(other) / (batch_size - 1)))
+            while len(positive) < count:
+                cycle = positive[:n_positive]
+                rng.shuffle(cycle)
+                positive.extend(cycle[:count - len(positive)])
+        batches: list[list[int]] = [[] for _ in range(count)]
+        capacities = [batch_size] * count
+        if drop_last and count:
+            # Pack all but the last batch before dropping the remainder. Dropping
+            # every undersized evenly spread batch would discard too many crops.
+            capacities[-1] = len(positive) + len(other) - (count - 1) * batch_size
+        available = deque(range(count))
+        for index in positive:
+            slot = available.popleft()
+            batches[slot].append(index)
+            if len(batches[slot]) < capacities[slot]:
+                available.append(slot)
+        available = deque(i for i, batch in enumerate(batches) if len(batch) < capacities[i])
+        for index in other:
+            slot = available.popleft()
+            batches[slot].append(index)
+            if len(batches[slot]) < capacities[slot]:
+                available.append(slot)
+        dropped = 0
+        if drop_last and batches and len(batches[-1]) < batch_size:
+            dropped = len(batches.pop())
+        for batch in batches:
+            rng.shuffle(batch)
+        rng.shuffle(batches)
+        self.batches = batches
+        emitted = Counter(index for batch in batches for index in batch)
+        self.diagnostics = {
+            "unique_inoculum_patches": n_positive, "other_patches": len(other),
+            "repetitions": sum(emitted.values()) - len(emitted), "batches": len(batches),
+            "covered_batches": sum(any(has_inoculum[index] for index in batch) for batch in batches),
+            "dropped_patches": dropped,
+        }
+
+    def __iter__(self):
+        return (list(batch) for batch in self.batches)
+
+    def __len__(self) -> int:
+        return len(self.batches)

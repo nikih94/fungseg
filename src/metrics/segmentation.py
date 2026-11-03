@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from skimage.morphology import skeletonize
 
 
@@ -42,14 +43,29 @@ def _soft_open(mask: torch.Tensor) -> torch.Tensor:
     return F.max_pool2d(eroded, kernel_size=3, stride=1, padding=1)
 
 
-def soft_skeletonize(mask: torch.Tensor, iterations: int) -> torch.Tensor:
+def soft_skeletonize(mask: torch.Tensor, iterations: int, *,
+                     soft_skeleton_checkpointing: dict | None = None) -> torch.Tensor:
     """Return the differentiable morphological skeleton used by soft-clDice."""
     mask = mask.float().clamp(0.0, 1.0)
     skeleton = F.relu(mask - _soft_open(mask))
-    for _ in range(max(0, iterations)):
-        mask = _soft_erode(mask)
-        delta = F.relu(mask - _soft_open(mask))
-        skeleton = skeleton + F.relu(delta - skeleton * delta)
+    settings = soft_skeleton_checkpointing or {}
+    use_checkpoint = bool(settings.get("enabled", False)) and torch.is_grad_enabled() and mask.requires_grad
+    chunk_size = int(settings.get("iterations_per_checkpoint", 10)) if use_checkpoint else max(1, iterations)
+    for start in range(0, max(0, iterations), chunk_size):
+        count = min(chunk_size, iterations - start)
+
+        def advance(mask, skeleton, count=count):
+            # Bind the count now: backward may run after the final partial chunk.
+            for _ in range(count):
+                mask = _soft_erode(mask)
+                delta = F.relu(mask - _soft_open(mask))
+                skeleton = skeleton + F.relu(delta - skeleton * delta)
+            return mask, skeleton
+
+        if use_checkpoint:
+            mask, skeleton = checkpoint(advance, mask, skeleton, use_reentrant=False)
+        else:
+            mask, skeleton = advance(mask, skeleton)
     return skeleton
 
 
@@ -83,6 +99,7 @@ def soft_cldice_scores_from_probabilities(
     targets: torch.Tensor,
     iterations: int | Sequence[int] | torch.Tensor = 3,
     smooth: float = 1.0,
+    *, soft_skeleton_checkpointing: dict | None = None,
 ) -> torch.Tensor:
     """Return differentiable per-sample clDice scores for normalized predictions."""
     predictions = _as_nchw(predictions)
@@ -109,13 +126,14 @@ def soft_cldice_scores_from_probabilities(
                 targets[indices],
                 iterations=value,
                 smooth=smooth,
+                soft_skeleton_checkpointing=soft_skeleton_checkpointing,
             )
             for index, score in zip(indices, group_scores):
                 scores[index] = score
         return torch.stack([score for score in scores if score is not None])
     return _cldice_from_skeletons(
-        soft_skeletonize(predictions, iterations),
-        soft_skeletonize(targets, iterations),
+        soft_skeletonize(predictions, iterations, soft_skeleton_checkpointing=soft_skeleton_checkpointing),
+        soft_skeletonize(targets, iterations, soft_skeleton_checkpointing=soft_skeleton_checkpointing),
         predictions,
         targets,
         smooth,

@@ -217,10 +217,110 @@ class TracinAnalysisTests(unittest.TestCase):
             patches, summary = build_patch_manifest([record], training, analysis)
             self.assertEqual(len(patches), 2)
             self.assertEqual({patch.category for patch in patches}, {"background_only", "loci_only"})
+            analysis['sampling']['mode'] = 'all'
+            exhaustive, all_summary = build_patch_manifest([record], training, analysis)
+            self.assertEqual([(p.x, p.y) for p in exhaustive], [(0, 0), (2, 0), (0, 2), (2, 2)])
+            self.assertEqual(all_summary[0]['selected_background_only'], 3)
+            self.assertTrue({p.patch_id for p in patches} < {p.patch_id for p in exhaustive})
+            analysis['seed'] = 999
+            self.assertEqual(exhaustive, build_patch_manifest([record], training, analysis)[0])
             cache = build_patch_cache(patches, root / "cache", training)
             self.assertEqual(np.load(cache[0], mmap_mode="r").shape, (2, 2, 2, 3))
             self.assertEqual(summary[0]["spatial_candidates"], 4)
 
+
+    def test_analysis_sampling_and_checkpoint_validation(self):
+        import yaml
+        from copy import deepcopy
+        baseline = yaml.safe_load(Path('tracin-hrnet/tracin-config.yaml').read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'analysis.yaml'
+            for settings in [None, [], {'enabled': 1}, {'enabled': 'false'},
+                             {'iterations_per_checkpoint': 0}, {'iterations_per_checkpoint': True},
+                             {'iterations_per_checkpoint': 1.5}]:
+                config = deepcopy(baseline)
+                config['loss']['soft_skeleton_checkpointing'] = settings
+                path.write_text(yaml.safe_dump(config))
+                with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, 'soft_skeleton_checkpointing'):
+                    load_tracin_config(path)
+            baseline['sampling']['mode'] = 'invalid'
+            path.write_text(yaml.safe_dump(baseline))
+            with self.assertRaisesRegex(ValueError, 'sampling.mode'):
+                load_tracin_config(path)
+            del baseline['sampling']['mode']
+            path.write_text(yaml.safe_dump(baseline))
+            self.assertEqual(load_tracin_config(path)['sampling']['mode'], 'stratified')
+
+    def test_dedicated_hrnet_workflow(self):
+        from types import SimpleNamespace
+        from src.data.training_setup import build_splits
+        from src.utils.config import load_config
+        from src.analysis.tracin import build_analysis_model
+        from src.analysis.tracin_layers import resolve_layers, layer_catalog
+        training = load_config('tracin-hrnet/hrnetv2-w32-fcn.yaml')
+        analysis = load_tracin_config('tracin-hrnet/tracin-config.yaml')
+        validate_tracin_loss_matches_training(training, analysis)
+        sources = [SimpleNamespace(source_id=f'image_{i}') for i in range(40)]
+        splits, mode = build_splits(training, sources)
+        self.assertEqual(mode, 'kfold')
+        self.assertEqual(splits, build_splits(training, sources)[0])
+        self.assertEqual(len(splits), 5)
+        validation = []
+        for split in splits:
+            self.assertEqual((len(split.train_sources), len(split.val_sources)), (32, 8))
+            self.assertFalse(set(split.train_sources) & set(split.val_sources))
+            self.assertEqual(split.test_sources, [])
+            validation.extend(split.val_sources)
+        self.assertCountEqual(validation, [r.source_id for r in sources])
+        self.assertEqual(training['train']['epochs'], 30)
+        self.assertFalse(training['early_stopping']['enabled'])
+        self.assertFalse(training['test_evaluation']['enabled'])
+        self.assertFalse(training['join_masks']['evaluation_enabled'])
+        checkpoints = training['checkpointing']
+        self.assertEqual(checkpoints['primary'], 'val_loss')
+        self.assertEqual([k for k, v in checkpoints['selections'].items() if v['enabled']], ['val_loss'])
+        epochs = [1, 2, 3, 5, 8, 12, 17, 21, 25, 30]
+        self.assertEqual(checkpoints['explicit_epochs']['epochs'], epochs)
+        self.assertTrue(checkpoints['explicit_epochs']['enabled'])
+        self.assertFalse(checkpoints['interval']['enabled'])
+        self.assertFalse(checkpoints['save_last'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for epoch in epochs:
+                (root / f'epoch_{epoch:03d}.pt').touch()
+            (root / 'best_val_loss.pt').touch()
+            self.assertEqual([e for e, _ in discover_checkpoints(root, training, analysis)], epochs)
+        model = build_analysis_model(training)
+        names = resolve_layers(model, analysis['layers'])
+        self.assertEqual(names, ['decoder.conv_seg', 'decoder.convs.0.conv',
+                                'encoder.stage4.2.branches.0.3.conv2',
+                                'encoder.stage4.2.branches.3.3.conv2'])
+        catalog = {r['name']: r for r in layer_catalog(model, training['optimizer'])}
+        self.assertEqual([catalog[n]['optimizer_group'] for n in names],
+                         ['decoder', 'decoder', 'encoder', 'encoder'])
+
+    def test_hrnet_adaptive_checkpointed_sample_gradients(self):
+        from copy import deepcopy
+        from src.losses.factory import build_loss
+        from src.analysis.tracin_layers import batch_layer_gradients
+        torch.manual_seed(18)
+        model = nn.Sequential(nn.Conv2d(3, 3, 1)).eval()
+        inputs = torch.randn(4, 3, 12, 12)
+        encoded = torch.zeros(4, 13, 12, dtype=torch.long)
+        encoded[1, :12] = 2
+        encoded[2, 3:9, 3:9] = 1
+        encoded[3, 3:9, 3:9] = 1
+        encoded[3, :3] = 2
+        encoded[:, -1, 0] = 13
+        config = load_tracin_config('tracin-hrnet/tracin-config.yaml')['loss']
+        gradients = []
+        for enabled in (False, True):
+            loss_config = deepcopy(config)
+            loss_config['soft_skeleton_checkpointing']['enabled'] = enabled
+            loss = TracinAdaptiveLoss(build_loss(loss_config))
+            gradients.append(batch_layer_gradients(model, ['0'], inputs, encoded, loss)['0'])
+        for ordinary, checkpointed in zip(*gradients):
+            torch.testing.assert_close(ordinary, checkpointed, rtol=1e-6, atol=1e-7)
 
     def test_config_rejects_non_positive_batch(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -23,6 +23,7 @@ from src.data.discovery import (
 from src.data.dataset import compose_multiclass_mask
 from src.data.folds import make_csv_train_val_test_split
 from src.inference.core import predict_probabilities_on_image, probabilities_to_binary_mask, resolve_device, save_rgb_image
+from src.metrics.composite import composite_definitions, evaluation_composites
 from src.metrics.segmentation import (
     cldice_score_from_masks,
     dice_score_from_masks,
@@ -325,7 +326,8 @@ def _save_threshold_plot(rows: list[dict], metric_name: str, output_path: Path) 
         "cldice": "clDice",
         "predicted_foreground_fraction": "Predicted foreground fraction",
     }
-    axis.set(xlabel="Foreground threshold", ylabel=metric_labels[metric_name], xlim=(0.5, 1.0), ylim=(0.0, 1.0))
+    label = metric_labels.get(metric_name, metric_name.replace("_", " ").capitalize())
+    axis.set(xlabel="Foreground threshold", ylabel=label, xlim=(0.5, 1.0), ylim=(0.0, 1.0))
     axis.grid(True, alpha=0.3)
     axis.legend(fontsize="small")
     figure.tight_layout()
@@ -442,15 +444,18 @@ def run_test_evaluation(
                 ),
             ),
         )
+        metrics.update(evaluation_composites(metrics, config))
         metric_rows.append({
             "source_id": record.source_id, "image_path": str(record.image_path), "mask_path": mask_path_value,
             "threshold": threshold_value, **metrics,
         })
         for threshold in tqdm(thresholds, desc=f"Thresholds | {record.source_id}", leave=False):
+            threshold_metrics = _metrics(probabilities, target_mask, threshold, metric_device)
+            threshold_metrics.update(evaluation_composites(threshold_metrics, config))
             threshold_rows.append({
                 "source_id": record.source_id,
                 "threshold": threshold,
-                **_metrics(probabilities, target_mask, threshold, metric_device),
+                **threshold_metrics,
             })
 
     if multiclass:
@@ -464,6 +469,7 @@ def run_test_evaluation(
         )
     else:
         metric_names = ("dice", "iou", "precision", "recall", "f1", "cldice", "predicted_foreground_fraction")
+    metric_names = (*metric_names, *composite_definitions(config))
     metric_rows.append({
         "source_id": "mean", "image_path": "", "mask_path": "",
         "threshold": "argmax" if multiclass else inference_threshold,
@@ -487,6 +493,8 @@ def run_test_evaluation(
             "dice_loci", "dice_inoculum", "dice_macro_foreground", "cldice_loci",
             "precision_macro_foreground", "recall_macro_foreground", "f1_macro_foreground",
         ]
+        if "balanced" in composite_definitions(config):
+            plotted.append("balanced")
         axis.bar(plotted, [metric_rows[-1][name] for name in plotted])
         axis.set_ylim(0.0, 1.0)
         axis.tick_params(axis="x", rotation=30)

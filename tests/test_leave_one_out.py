@@ -200,6 +200,12 @@ class WorkflowTests(unittest.TestCase):
                     return original_validation(trainer, *args, **kwargs)
                 with patch("src.train.build_model", side_effect=model_factory), patch("src.inference.test_evaluation.build_model", side_effect=lambda _: TinyModel()), patch.object(Trainer, "_evaluate_full_images", validation):
                     execute(config, inputs, manifest, run, store, torch.device("cpu"), logging.getLogger("loo_test"))
+                # Queue completion validation uses the holdout artifacts for both modes.
+                save_yaml(run / "config.yaml", config)
+                (run / "metadata.csv").write_bytes(Path(config["split"]["csv_path"]).read_bytes())
+                save_json(run / "split_manifest.json", manifest)
+                from src.utils.experiment_runner import validate_run_artifacts
+                validate_run_artifacts(run, config)
                 self.assertEqual(len(models), 2 if mode == "fast" else 6)
                 self.assertEqual(bool(validations), mode == "nested")
                 for group in manifest["outer_groups"]:
@@ -262,9 +268,15 @@ class WorkflowTests(unittest.TestCase):
             config_path = root / "config.yaml"
             save_yaml(config_path, config)
             from src.leave_one_out import main
-            with patch("sys.argv", ["leave_one_out", "--config", str(config_path)]), patch("src.train.build_model", side_effect=lambda _: TinyModel()), patch("src.inference.test_evaluation.build_model", side_effect=lambda _: TinyModel()):
+            run = root / "queue" / "assigned"
+            with patch("sys.argv", ["leave_one_out", "--config", str(config_path), "--run-dir", str(run)]), patch("src.train.build_model", side_effect=lambda _: TinyModel()), patch("src.inference.test_evaluation.build_model", side_effect=lambda _: TinyModel()):
                 main()
-            run = next((root / "runs").iterdir())
+            from src.utils.experiment_runner import validate_run_artifacts
+            validate_run_artifacts(run, config)
+            with patch("sys.argv", ["leave_one_out", "--config", str(config_path), "--run-dir", str(run)]), self.assertRaises(FileExistsError):
+                main()
+            with patch("sys.argv", ["leave_one_out", "--resume-run", str(run), "--run-dir", str(run)]), self.assertRaises(SystemExit):
+                main()
             with patch("sys.argv", ["leave_one_out", "--resume-run", str(run)]), patch("src.train.build_model", side_effect=AssertionError("Unexpected training")):
                 main()
             policy_file = next((run / "outer_groups").glob("*/policy/refit_policy.json"))

@@ -63,6 +63,7 @@ class CachedTrainingCropRecord:
     resolution_bucket: str = "normal"
     scale_label: str = "normal"
     source_crop_size: int | None = None
+    has_inoculum: bool = False
 
 
 @dataclass(frozen=True)
@@ -760,6 +761,10 @@ def build_epoch_training_crop_records(
                 local_x=local_x,
                 local_y=local_y,
                 patch_size=patch_size,
+                has_inoculum=bool(
+                    segmentation_mode == "multiclass"
+                    and (cached[by_name["inoculum"]] > threshold).any()
+                ),
                 foreground_pixels=foreground_pixels,
                 is_background_only=foreground_pixels == 0,
                 soft_cldice_iterations=crop_iterations,

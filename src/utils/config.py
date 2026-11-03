@@ -45,6 +45,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "drop_last": False,
         "image_size": None,
         "train_patch_cache": {"enabled": True},
+        "spread_inoculum": {"enabled": False, "allow_repetition": False},
     },
     "patching": {
         "patch_size": 512,
@@ -183,6 +184,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "loss": {
+        "soft_skeleton_checkpointing": {"enabled": False, "iterations_per_checkpoint": 10},
         "name": "bce_dice_cldice",
         "weighting": "adaptive",
         "focal_gamma": 2.0,
@@ -739,6 +741,14 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         loaded = yaml.safe_load(handle) or {}
 
     config = _deep_update(deepcopy(DEFAULT_CONFIG), loaded)
+    checkpoint_settings = config["loss"]["soft_skeleton_checkpointing"]
+    if not isinstance(checkpoint_settings, dict):
+        raise ValueError("loss.soft_skeleton_checkpointing must be a mapping.")
+    if not isinstance(checkpoint_settings.get("enabled"), bool):
+        raise ValueError("loss.soft_skeleton_checkpointing.enabled must be boolean.")
+    chunk = checkpoint_settings.get("iterations_per_checkpoint")
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk <= 0:
+        raise ValueError("loss.soft_skeleton_checkpointing.iterations_per_checkpoint must be a positive integer.")
     loaded_optimizer = loaded.get("optimizer", {})
     if isinstance(loaded_optimizer, dict):
         has_encoder_lr = "encoder_lr" in loaded_optimizer
@@ -787,6 +797,19 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         raise ValueError("patching.patch_size and patching.stride must be positive.")
     if overlap < 0:
         raise ValueError("patching.overlap must be non-negative.")
+    spread = config["data"].get("spread_inoculum", {})
+    if not isinstance(spread, dict):
+        raise ValueError("data.spread_inoculum must be a mapping.")
+    for key in ("enabled", "allow_repetition"):
+        spread.setdefault(key, False)
+        if not isinstance(spread[key], bool):
+            raise ValueError(f"data.spread_inoculum.{key} must be a boolean.")
+    config["data"]["spread_inoculum"] = spread
+    if spread["enabled"]:
+        if str(config["segmentation"].get("mode", "binary")).lower() != "multiclass":
+            raise ValueError("data.spread_inoculum requires multiclass segmentation.")
+        if int(config["data"]["batch_size"]) < 1:
+            raise ValueError("data.spread_inoculum requires a positive batch size.")
     cache_cfg = config["data"].get("train_patch_cache", {})
     if not isinstance(cache_cfg, dict):
         raise ValueError("data.train_patch_cache must be a mapping.")

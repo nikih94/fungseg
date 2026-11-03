@@ -157,12 +157,25 @@ class TracinLayerTests(unittest.TestCase):
             run = root / 'run'
             fold = run / 'fold_0'
             fold.mkdir(parents=True)
-            training = yaml.safe_load(Path('multiclass-config-segformer.yaml').read_text())
+            from src.utils.config import DEFAULT_CONFIG
+            from copy import deepcopy
+            training = deepcopy(DEFAULT_CONFIG)
+            training['segmentation']['mode'] = 'multiclass'
+            fixture_loss = {
+                'name': 'multiclass_adaptive_patch_ce_dice_loci_cldice',
+                'patch_type_weights': {}, 'iterations': 4, 'iterations_csv': None,
+                'static_patch_iterations': {'enabled': True, 'margin_iterations': 0, 'round_up_to': 1},
+                'smooth': 1e-6, 'cldice_smooth': 1.0,
+            }
+            training['loss'] = deepcopy(fixture_loss)
+            training['optimizer'] = {'name': 'adamw', 'encoder_lr': 0.1, 'decoder_lr': 0.3}
+            training['checkpointing']['tracin_learning_rate']['group_name'] = 'decoder'
             (run / 'config.yaml').write_text(yaml.safe_dump(training))
             (run / 'split_manifest.csv').write_text('fold,split,source_id\n0,train,train\n0,val,val\n')
             torch.save({'model_state_dict': self.model.state_dict(), 'learning_rate_metadata': {
                 'tracin_learning_rates': {'timing': 'used_during_epoch', 'values_by_group': {'encoder': 0.1, 'decoder': 0.3}}}}, fold / 'epoch_001.pt')
             analysis = yaml.safe_load(Path('tracin-config.yaml').read_text())
+            analysis['loss'] = deepcopy(fixture_loss)
             analysis['layers'] = {'mode': 'names', 'names': self.layers}
             analysis['checkpoints']['epochs'] = [1]
             analysis['cache']['enabled'] = False
@@ -215,6 +228,11 @@ class TracinLayerTests(unittest.TestCase):
                     run_analysis(config_path, run)
                 self.assertEqual(before, {p: p.read_bytes() for p in output.rglob('*') if p.is_file()})
                 split_file.write_bytes(original_splits)
+                analysis['sampling']['mode'] = 'all'
+                config_path.write_text(yaml.safe_dump(analysis))
+                with self.assertRaisesRegex(ValueError, 'different analysis settings'):
+                    run_analysis(config_path, run)
+                self.assertEqual(before, {p: p.read_bytes() for p in output.rglob('*') if p.is_file()})
                 analysis['layers']['names'] = ['segmentation_head']
                 config_path.write_text(yaml.safe_dump(analysis))
                 with self.assertRaisesRegex(ValueError, 'different analysis settings'):

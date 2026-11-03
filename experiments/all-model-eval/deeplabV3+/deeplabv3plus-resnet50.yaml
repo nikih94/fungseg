@@ -1,0 +1,234 @@
+project:
+  name: fungi_multiclass_segmentation
+
+segmentation:
+  mode: multiclass
+  classes:
+    background: 0
+    loci: 1
+    inoculum: 2
+  overlap_precedence: inoculum
+
+paths:
+  images_dir: data/images
+  mask_dirs:
+    loci: data/loci_masks
+    inoculum: data/inoculum_masks
+  runs_dir: runs
+  outputs_dir: outputs
+
+join_masks:
+  enabled: false
+  masks_dir: data/join_masks
+  merge_with_loci: false
+  evaluation_enabled: true
+
+data:
+  drop_last: true # Avoid singleton training batches in ASPP BatchNorm.
+  spread_inoculum:
+    enabled: true
+    allow_repetition: true
+  image_extensions: [".png", ".jpg", ".jpeg", ".tif", ".tiff"]
+  num_workers: 4
+  persistent_workers: false
+  prefetch_factor:  2
+  pin_memory: true
+  batch_size:  8
+  train_patch_cache:
+    enabled: true
+
+patching:
+  patch_size: 768 #  1024 #512
+  overlap: 384 #512 #256
+  stride: 512 # 768 #384 #256
+  filter_empty_patches: true
+  mask_threshold: 127
+  min_foreground_pixels: 128
+  image_resampling: lanczos
+  mask_resampling: foreground_preserving
+  train:
+    random_offset:
+      enabled: true
+      max_fraction_of_patch: 0.5
+    background_only:
+      enabled: true
+      percentage_of_background: 15.0
+    scaled_context:
+      enabled: false
+      probability: 0.4
+      max_scale: 4.0
+      beta_alpha: 1.0
+      beta_beta: 2.0
+      containment_filter:
+        enabled: true
+        threshold: 0.8
+        preserve_normal_patches: true
+
+validation:
+  full_image:
+    enabled: true
+    patch_cache:
+      enabled: true
+    batch_size: 8
+    interval_epochs: 1
+    selection: all
+    composite_metrics:
+      balanced:
+        weights:
+          dice_loci_per_image: 0.4
+          dice_inoculum_per_image: 0.2
+          cldice_per_image: 0.4
+    soft_cldice_foreground_only: true
+
+
+augmentations:
+  normalize: # do not touch this
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+  train: # this can be edited
+    horizontal_flip_p: 0.8
+    vertical_flip_p: 0.5
+    random_rotate_90_p: 0.8
+    affine:
+      translate_x: [-0.02, 0.02]
+      translate_y: [-0.02, 0.02]
+      scale: [0.90, 1.1]
+      rotate: [-10, 10]
+      p: 0.4
+    random_brightness_contrast:
+      brightness_limit: [-0.15, 0.15]
+      contrast_limit: [-0.15, 0.15]
+      p: 0.2
+    random_gamma:
+      gamma_limit: [90, 110]
+      p: 0.2
+    clahe:
+      clip_limit: [1.0, 2.0]
+      tile_grid_size: [8, 8]
+      p: 0.1
+    blur:
+      gaussian_blur_limit: [3, 5]
+      gaussian_sigma_limit: [0.2, 0.8]
+      defocus_radius: [2, 3]
+      defocus_alias_blur: [0.1, 0.3]
+      p: 0.1
+    gauss_noise_p: 0.05
+
+cv:
+  n_splits: 5
+  shuffle_groups: true
+  random_state: 42
+
+split:
+  mode: csv # csv, csv_kfold, or kfold
+  csv_path: data/image_splits.csv
+
+model:
+  name: deeplabv3plus_resnet50
+  in_channels: 3
+  num_classes: 3
+  encoder_name: resnet50
+  encoder_weights: imagenet
+
+loss:
+  iterations: 140
+  name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: adaptive #fixed # adaptive # adaptive or fixed; both weight tables remain available
+  patch_type_weights:
+    background_only:
+      cross_entropy: 1.0
+      dice_loci: 0.0
+      dice_inoculum: 0.0
+      loci_cldice: 0.0
+    inoculum_only:
+      cross_entropy: 0.5
+      dice_loci: 0.0
+      dice_inoculum: 0.5
+      loci_cldice: 0.0
+    loci_only:
+      cross_entropy: 0.3333333333333333
+      dice_loci: 0.3333333333333333
+      dice_inoculum: 0.0
+      loci_cldice: 0.3333333333333333
+    loci_and_inoculum:
+      cross_entropy: 0.25
+      dice_loci: 0.25
+      dice_inoculum: 0.25
+      loci_cldice: 0.25
+  static_patch_iterations:
+    enabled: true
+    margin_iterations: 10
+    round_up_to: 10
+  smooth: 1.0e-6
+  cldice_smooth: 1.0
+
+optimizer:
+  name: adamw
+  encoder_lr: 1.0e-5
+  decoder_lr: 1.0e-4
+  weight_decay: 0.0001
+
+scheduler:
+  name: reduce_on_plateau
+  mode: min
+  factor: 0.5
+  patience: 5
+  threshold: 0.001
+  threshold_mode: abs
+  min_lr:
+    encoder: 1.0e-7
+    decoder: 1.0e-6
+  monitor: val_loss
+
+
+
+early_stopping:
+  enabled: false
+  monitor: balanced
+  mode: max
+  patience: 8
+  min_delta: 0.001
+  start_epoch: 8
+
+checkpointing:
+  interval:
+    enabled: false
+  primary: balanced
+  save_last: false
+  explicit_epochs:
+    enabled: false
+    epochs: [1, 2, 3, 5, 8, 12, 17, 25, 32, 40]
+  tracin_learning_rate:
+    group_name: decoder
+    timing: used_during_epoch
+  selections:
+    val_loss:
+      enabled: false
+      filename: best_val_loss.pt
+      monitor: val_loss
+      mode: min
+    balanced:
+      enabled: true
+      filename: best_balanced.pt
+      monitor: val_balanced
+      mode: max
+
+train:
+  epochs: 30
+  mixed_precision: true
+  grad_clip: 1.0
+  threshold: 0.5
+  seed: 42
+  device: auto
+  use_tqdm: true
+  compute_hard_cldice_metrics: false
+
+inference:
+  decision: argmax
+  save_probabilities: true
+
+test_evaluation:
+  enabled: true
+
+qualitative_evaluation:
+  enabled: false

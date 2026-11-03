@@ -98,10 +98,22 @@ def load_tracin_config(path: str | Path) -> dict[str, Any]:
         raise ValueError(
             "TracIn loss must explicitly define: " + ", ".join(missing_loss_keys)
         )
+    checkpointing = loss.get("soft_skeleton_checkpointing", {})
+    if not isinstance(checkpointing, dict):
+        raise ValueError("loss.soft_skeleton_checkpointing must be a mapping.")
+    enabled = checkpointing.get("enabled", False)
+    chunk = checkpointing.get("iterations_per_checkpoint", 10)
+    if not isinstance(enabled, bool):
+        raise ValueError("loss.soft_skeleton_checkpointing.enabled must be boolean.")
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk <= 0:
+        raise ValueError("loss.soft_skeleton_checkpointing.iterations_per_checkpoint must be a positive integer.")
     config["loss"] = loss
     sampling = loaded.get("sampling", {})
     if not isinstance(sampling, dict):
         raise ValueError("sampling must be a mapping.")
+    mode = sampling.get("mode", "stratified")
+    if mode not in ("all", "stratified"):
+        raise ValueError("sampling.mode must be all or stratified.")
     count = int(sampling.get("patches_per_image", 24))
     raw_quotas = sampling.get("category_quotas", dict(zip(CATEGORIES, (2, 1, 3, 18))))
     if count <= 0 or not isinstance(raw_quotas, dict) or set(raw_quotas) != set(CATEGORIES):
@@ -112,7 +124,7 @@ def load_tracin_config(path: str | Path) -> dict[str, Any]:
     priority = [str(name) for name in sampling.get("shortage_priority", CATEGORIES)]
     if len(priority) != len(CATEGORIES) or set(priority) != set(CATEGORIES):
         raise ValueError("sampling.shortage_priority must list every category once.")
-    config["sampling"] = {"patches_per_image": count, "category_quotas": quotas, "shortage_priority": priority}
+    config["sampling"] = {"mode": mode, "patches_per_image": count, "category_quotas": quotas, "shortage_priority": priority}
     checkpoints = loaded.get("checkpoints", {})
     if not isinstance(checkpoints, dict):
         raise ValueError("checkpoints must be a mapping.")
@@ -275,7 +287,7 @@ def build_patch_manifest(
             for x in strict_non_overlapping_positions(record.width, patch_size):
                 target_patch = crop_and_pad_array(target, x, y, patch_size)
                 candidates.append({"x": x, "y": y, "category": patch_category(target_patch)})
-        selected = select_stratified_candidates(
+        selected = candidates if sampling.get("mode", "stratified") == "all" else select_stratified_candidates(
             candidates, source_id=record.source_id, seed=int(tracin_config["seed"]),
             patches_per_image=int(sampling["patches_per_image"]),
             quotas=sampling["category_quotas"], shortage_priority=sampling["shortage_priority"],

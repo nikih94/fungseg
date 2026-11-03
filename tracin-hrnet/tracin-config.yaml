@@ -1,0 +1,79 @@
+version: 1
+
+seed: 42
+batch_size: 8
+device: auto
+show_progress: true
+
+# Objective settings must match the saved training loss. Skeleton checkpointing
+# controls memory only and may differ between training and analysis.
+
+loss:
+  iterations_csv: null
+  soft_skeleton_checkpointing:
+      enabled: true
+      iterations_per_checkpoint: 10
+  iterations: 140
+  name: multiclass_adaptive_patch_ce_dice_loci_cldice
+  weighting: adaptive #fixed # adaptive # adaptive or fixed; both weight tables remain available
+  patch_type_weights:
+    background_only:
+      cross_entropy: 1.0
+      dice_loci: 0.0
+      dice_inoculum: 0.0
+      loci_cldice: 0.0
+    inoculum_only:
+      cross_entropy: 0.5
+      dice_loci: 0.0
+      dice_inoculum: 0.5
+      loci_cldice: 0.0
+    loci_only:
+      cross_entropy: 0.3333333333333333
+      dice_loci: 0.3333333333333333
+      dice_inoculum: 0.0
+      loci_cldice: 0.3333333333333333
+    loci_and_inoculum:
+      cross_entropy: 0.25
+      dice_loci: 0.25
+      dice_inoculum: 0.25
+      loci_cldice: 0.25
+  static_patch_iterations:
+    enabled: true
+    margin_iterations: 10
+    round_up_to: 10
+  smooth: 1.0e-6
+  cldice_smooth: 1.0
+
+
+sampling:
+  mode: all
+  patches_per_image: 24
+  category_quotas:
+    background_only: 2
+    inoculum_only: 1
+    loci_and_inoculum: 3
+    loci_only: 18
+  shortage_priority: [loci_only, loci_and_inoculum, background_only, inoculum_only]
+
+checkpoints:
+  selection: null # Analyze the complete scheduled trajectory, excluding best_val_loss.pt.
+  epochs: null
+  require_all_configured: true
+  learning_rate_group: auto # Saved optimizer-group rate for each layer; decoder reproduces legacy weighting.
+
+# Final classifier, FCN features, and final residual convolutions before fusion.
+layers:
+  mode: names
+  names:
+    - decoder.conv_seg
+    - decoder.convs.0.conv
+    - encoder.stage4.2.branches.0.3.conv2
+    - encoder.stage4.2.branches.3.3.conv2
+
+cache:
+  enabled: true
+
+output:
+  directory: null
+  write_patch_pair_scores: true
+  write_layer_scores: true

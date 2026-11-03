@@ -123,6 +123,35 @@ def get_val_transforms(
     return A.Compose(ops)
 
 
+class InoculumPreservingTransforms:
+    """Retry geometry losing inoculum, then resize safely and normalize."""
+
+    def __init__(self, transforms: A.Compose, image_size: int | None,
+                 augmentations_config: dict[str, Any]) -> None:
+        self.transforms = transforms
+        self.fallback = get_val_transforms(image_size, augmentations_config)
+
+    def set_random_seed(self, seed: int) -> None:
+        self.transforms.set_random_seed(seed)
+
+    def __call__(self, *, image: np.ndarray, mask: np.ndarray) -> dict[str, Any]:
+        preserve = bool((mask == 2).any())
+        for _ in range(3 if preserve else 1):
+            result = self.transforms(image=image, mask=mask)
+            if not preserve or bool((result["mask"] == 2).any()):
+                return result
+        result = self.fallback(image=image, mask=mask)
+        size = result["image"].shape[-2:]
+        # Pool class occupancy to preserve tiny regions even during downsampling.
+        target = torch.zeros(size, dtype=torch.long)
+        for class_id in (1, 2):
+            occupancy = torch.from_numpy((mask == class_id).astype(np.float32))[None, None]
+            resized = torch.nn.functional.adaptive_max_pool2d(occupancy, size)[0, 0]
+            target[resized > 0] = class_id
+        result["mask"] = target
+        return result
+
+
 class SegmentationPatchDataset(Dataset):
     def __init__(
         self,
