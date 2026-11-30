@@ -161,3 +161,7 @@ sizes; see the README's Model complexity benchmark section for measurement detai
 ### Soft-skeleton checkpointing and patch geometry
 
 `loss.soft_skeleton_checkpointing` defaults to `{enabled: false, iterations_per_checkpoint: 10}`. Enabling it changes activation retention during differentiable prediction skeletonization only. Non-reentrant chunks preserve the initial skeleton, final partial chunk, float32 computation and complete gradients. Patch size, batch size, crop/augmentation geometry, per-target iteration counts, grouping and zero-weight skipping are unchanged. Targets and no-gradient validation use ordinary execution. The model-complexity checkpoint sweep reuses the first split and shared configured CPU cache with identical data seeds; see README for the CUDA command and incremental reports.
+
+## Cardini fine-tuning overrides
+
+The isolated `src.fine_tuning` workflow inherits source patch geometry and augmentation but overrides `filter_empty_patches` and `min_foreground_pixels` from `fine_tuning.yaml`. The default minimum of 1 retains sparse skeleton patches that the source experiment’s larger minimum could discard. Empty candidates follow the inherited background-only quota when filtering is enabled; disabling filtering retains candidates regardless of foreground count, subject to inherited containment filtering. Whole-image held-out evaluation is unfiltered. See [fine_tuning.md](fine_tuning.md) for the independent soft-clDice loss weight and fixed iteration override.

@@ -1,0 +1,19 @@
+# Run from the repository root; relative paths resolve from the working directory.
+source_config: runs/all-model-eval/hrnet/hrnetv2-w48-fcn_20261001_204247_659130_b25c84e2/config.yaml
+source_checkpoint: runs/all-model-eval/hrnet/hrnetv2-w48-fcn_20261001_204247_659130_b25c84e2/fold_0/best_balanced.pt
+image_dir: data/other-test-data/Cardini_et_al_images
+mask_dir: data/other-test-data/Cardini_et_al_images_masks
+train_images: 5
+seed: 42
+epochs: 5
+learning_rate: 0.00001
+batch_size: 2
+device: auto
+threshold: 0.5
+output_root: runs/fine_tuning
+# Override the source model's 128-pixel minimum for sparse skeleton targets.
+filter_empty_patches: true
+min_foreground_pixels: 1
+# Set weight to 0 to use BCE + Dice only. Remaining weight is split equally.
+soft_cldice_weight: 0.8
+soft_cldice_iterations: 20

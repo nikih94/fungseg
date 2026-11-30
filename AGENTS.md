@@ -35,6 +35,8 @@ When documentation and implementation disagree, inspect the code, active YAML co
 ├── tracin-implementation.md          # TracIn implementation checklist
 ├── multiclassHRNetOCR.yaml          # HRNetV2-W40/OCR variant of the SegFormer experiment
 ├── multiclass-config-segformer.yaml  # matching multiclass SegFormer MiT-B3 experiment
+├── fine_tuning.yaml                 # Small Cardini fine-tuning experiment settings
+├── fine_tuning.md                   # Fine-tuning usage, target semantics, and artifacts
 ├── requirements.txt                  # runtime dependencies
 ├── experiments/                      # grouped training YAMLs and usage README
 │   ├── hrnet-leave-one-out/          # local HRNet medium/strain sequential holdout queue
@@ -42,6 +44,7 @@ When documentation and implementation disagree, inspect the code, active YAML co
 │   └── encoder-train/                # two model baselines plus zero/equal encoder-LR variants
 ├── data/                             # local datasets and split metadata
 ├── src/                              # application code
+│   ├── fine_tuning/                  # Isolated Cardini checkpoint adaptation and evaluation
 │   ├── leave_one_out.py              # fast/nested group-holdout CLI and atomic stages
 │   ├── data/leave_one_out.py         # metadata groups, memberships, deterministic seeds
 │   ├── utils/leave_one_out.py        # frozen fast/nested refit policies
@@ -55,6 +58,8 @@ When documentation and implementation disagree, inspect the code, active YAML co
 │   ├── add_soft_cldice_iteration_margin.py # Safety-margin training CSV
 │   ├── benchmark_cldice.py           # Reference Zhang CPU/CUDA diagnostic benchmark
 │   ├── benchmark_cldice_patches.py   # Batched foreground-patch hard-clDice benchmark
+│   ├── analysis/tracin_report.py     # CSV-first publication report CLI
+│   ├── analysis/tracin_reporting/    # Table validation, aggregation, and figure rendering
 │   ├── analysis/tracin.py             # Captum TracIn patch/image influence workflow
 │   ├── analysis/tracin_layers.py      # Layer selection and shared-gradient influence
 │   ├── analysis/model_complexity.py # Model complexity and soft-skeleton checkpoint sweep reports
@@ -74,6 +79,8 @@ When documentation and implementation disagree, inspect the code, active YAML co
 │   ├── models/segformer_refinement.py # MiT-B1/B2/B3 full-resolution refinement model
 │   └── ...                           # data, engine, models, patching, metrics, and utilities
 ├── tests/                            # unit and integration tests
+│   ├── test_fine_tuning.py           # Pairing, splits, adapter, and CPU workflow tests
+│   ├── test_tracin_report.py        # TracIn reporting and rendering coverage
 │   ├── test_composite_metrics.py     # Composite, backfill, and balanced ranking coverage
 │   ├── test_soft_skeleton_checkpointing.py # Numerical/gradient/storage/config checkpoint coverage
 │   ├── test_soft_skeleton_sweep.py # Sweep isolation, partial OOM and report coverage
@@ -139,6 +146,7 @@ Do not commit private datasets, large archives, checkpoints, or generated masks 
 
 - `src/analysis/dataset_statistics.py`: multiclass whole-image and non-overlapping partial-edge patch statistics, including foreground-plus-background comparison across original CSV splits; writes three reports under `outputs/<project>/dataset_statistics/`.
 - `src/train.py`: shared `run_training_stage` setup plus discovery, split construction, loaders, model/loss/optimizer/scheduler construction, fold execution, per-fold test evaluation and aggregation, and optional qualitative evaluation.
+- `src/analysis/tracin_report.py` and `src/analysis/tracin_reporting/`: CSV-first reporting of saved combined-layer TracIn results, including ranked image influence, fold matrices, and normalized strain/medium comparisons. Outputs live under `<analysis-dir>/report/{tables,figures}/` with provenance. `tests/test_tracin_report.py` covers reporting validation, aggregation, labels, and rendering.
 - `src/analysis/tracin.py`: post-training batched sample-wise selected-layer TracIn analysis using saved explicit checkpoints and split metadata, optionally accumulated through a monitor-selected best epoch into separate `tracin-analysis-<selection>/` outputs; combined scores and optional `layers/<module-name>/` diagnostics share gradients through `src/analysis/tracin_layers.py`.
 - `src/analysis/verify_tracin_batching.py`: CPU diagnostic comparing adaptive loss and TracIn influence across unbatched and sample-wise-batched execution.
 - `src/benchmark_cldice_patches.py`: seeded foreground-patch CPU/CUDA hard-clDice timing and per-patch equivalence artifacts.
@@ -239,3 +247,9 @@ Final reports should state:
 ### Inoculum-spreading maintenance
 
 `data.spread_inoculum` is a multiclass, model-independent training-only option; `enabled` and `allow_repetition` default to false. Preserve all retained epoch crops when `data.drop_last` is false; when true, pack full batches and omit at most one incomplete batch. Classify inoculum from final crop masks and use only current-fold sources. Repetition must cover every emitted batch when inoculum is available, and diagnostics must report dropped sample entries. Repetition can extend epochs; absent inoculum warns and falls back to ordinary batching. Both cached/direct datasets share inoculum-preserving augmentation retries and deterministic fallback in `dataset.py`. FIVES indices count as non-inoculum. Keep README, PATCHING_DESCRIPTION, and DESCRIPTION synchronized with sampler and augmentation behavior.
+
+### Cardini fine-tuning maintenance
+
+`src/fine_tuning/` is an isolated experiment configured by `fine_tuning.yaml` and documented in `fine_tuning.md`. Preserve whole-image splits, direct skeleton targets, and loci-versus-rest semantics. Reuse shared training/inference helpers without changing ordinary workflows. Save unwrapped checkpoint keys and distinguish the adapter task configuration from the original-head inference configuration. Artifacts belong in unique `runs/fine_tuning/` directories; source data and runs remain untouched.
+
+Fine-tuning foreground filtering and soft-clDice weight/iterations are explicit local settings. Keep their semantics synchronized in fine_tuning.md, README, DESCRIPTION, and PATCHING_DESCRIPTION; do not restore source iteration CSVs or automatic iteration policies in this workflow.

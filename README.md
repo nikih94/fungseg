@@ -992,3 +992,46 @@ only completed batches. Each training variant gets a fresh interpreter and CUDA
 allocator. Training measurement requires an available CUDA device; the default
 inference-only benchmark still supports CPU. Peaks describe this first epoch and
 recipe; different settings or later epoch crops can produce different peaks.
+
+
+### Paper-ready TracIn reports
+
+Generate descriptive reports from completed combined-layer analysis outputs:
+
+```bash
+venv/bin/python -m src.analysis.tracin_report \
+  --analysis-dir runs/<run>/tracin-analysis \
+  --metadata-csv data/image_splits.csv
+```
+
+Use `--output-dir` to choose a destination; the default is `<analysis-dir>/report`.
+Use `--plots-only` with the same destination to redraw exclusively from exported tables.
+Metadata requires unique `filename`, `strain`, and `medium` fields matching source IDs.
+The workflow validates fold membership and complete pair matrices, and checks the root
+summary against equal-validation-image, equal-fold aggregation. It does not load models.
+
+`tables/` contains `image_ranking.csv`, `image_labels.csv`, enriched `image_pairs.csv`,
+ordered `matrix_fold_<n>.csv`, `condition_by_validation.csv`, and `condition_summary.csv`.
+`figures/` contains PDF, SVG and 300-dpi PNG versions of the ranking, each fold matrix,
+and cross-condition comparison, plus `influence_matrices.pdf`. `provenance.json`
+records source hashes and definitions. Reusing a destination overwrites matching report files;
+use a fresh destination when reporting a different set of folds.
+
+The landscape ranking shows mean ± population SD across contributing folds, not a confidence
+interval. Compact filename labels retain distinguishing tokens; `image_labels.csv` maps
+back to full names. Matrices group both axes by strain then medium, with a common symmetric
+linear scale and no clipping. Positive scores indicate alignment with validation-loss gradients;
+negative scores indicate opposition. These are not causal retraining effects.
+
+The condition figure compares the four same/different strain and medium combinations.
+Each validation image's pair scores are divided by its mean absolute pair score, then
+averaged within category. Black diamonds average validation-image means within folds,
+then weight available folds equally. Blue points show individual validation images.
+Missing categories and zero denominators remain missing, with coverage counts in the summary.
+The result is descriptive; pairs and overlapping training folds are not independent replicates.
+
+## Cardini fine-tuning experiment
+
+Use `venv/bin/python -m src.fine_tuning --config fine_tuning.yaml` to initialize from a saved checkpoint, train on a seeded selection of Cardini images, and compare original/final loci predictions on the remaining images. Configure the image count, additional epochs, learning rate, and source model in `fine_tuning.yaml`. Results go into unique `runs/fine_tuning/` subdirectories. See [fine_tuning.md](fine_tuning.md) for target semantics, configuration, outputs, and checkpoint reuse.
+
+Fine-tuning exposes `filter_empty_patches` and `min_foreground_pixels` (default 1) to retain sparse skeleton patches independently of the source threshold. The supplied YAML enables soft-clDice with `soft_cldice_weight: 0.2` and `soft_cldice_iterations: 5`; set its weight to zero for BCE/Dice only. The fixed iteration setting replaces the source loss iteration count and bypasses source iteration mappings.
