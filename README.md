@@ -4,6 +4,8 @@ Modular PyTorch pipeline for patch-based semantic segmentation of fungal network
 
 The [methodology report](methodology.md) describes the shared paper protocol, both patching descriptions, CSV and CSV k-fold splits, the four selected models, and strain/medium holdout evaluation.
 
+For standalone CPU or CUDA inference with the trained HRNetV2-W48, copy the local `simple_inference/` folder including its exported model. See the [standalone inference guide](simple_inference/README.md).
+
 ## Quick start
 
 ```bash

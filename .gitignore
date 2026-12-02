@@ -45,3 +45,4 @@ data/other-test-data
 *.log
 .ipynb_checkpoints/
 
+/simple_inference/hrnet_w48_fcn.ts

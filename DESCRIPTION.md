@@ -4,6 +4,8 @@ This repository contains a config-driven PyTorch segmentation pipeline. The main
 
 ## Repository map
 
+- [simple_inference/](simple_inference/README.md) contains the portable HRNetV2-W48 inference CLI, requirements and local TorchScript export. The standalone runtime handles RGB decoding, normalization, overlapping patch prediction and class mask or probability TIFF output.
+
 - `experiments/hrnet-leave-one-out/`: local medium/strain HRNet holdout queue configs; other local groups remain ignored by Git.
 
 - [methodology.md](methodology.md): paper-oriented snapshot of the shared SegFormer-config training methodology, simplified and detailed patch sampling, CSV/CSV-k-fold splits, four selected model implementations, and planned strain/medium holdout protocols; contains no results.

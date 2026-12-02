@@ -16,6 +16,7 @@ When documentation and implementation disagree, inspect the code, active YAML co
 ```text
 .
 ├── AGENTS.md                         # agent instructions and maintenance rules
+├── simple_inference/                # Standalone HRNetV2-W48 runner, requirements, guide and local model
 ├── README.md                         # user quickstart and operational guide
 ├── DESCRIPTION.md                    # architecture and module map
 ├── methodology.md                    # paper methodology and selected model/holdout protocols
